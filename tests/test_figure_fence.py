@@ -1,6 +1,9 @@
 """図とシグネチャの資料の文が、中身のバッククォートで柵を閉じられないことの試験。"""
 
+from pathlib import Path
+
 import pytest
+from review_fakes import make_review
 
 from jigane.design.division import section_marks
 from jigane.design.parse import parse_design
@@ -16,9 +19,13 @@ from jigane.figures.models import (
     SignatureFigure,
     TreeFigure,
 )
-from jigane.policy_materials.compact import ChangeNodes
+from jigane.groups.definitions import MACRO
+from jigane.groups.viewpoints import SEPARATION_OF_CONCERNS
 from jigane.policy_materials.design_doc_structure import structure_text
-from jigane.skills import macro_compact
+from jigane.sequence import review_diagrams
+from jigane.skills.assembly import AssemblyInput
+from jigane.skills.launch_prompts import LaunchInput, launch_prompts
+from jigane.storage.store import ReviewKind
 
 _PANEL = Panel("図", 'graph TD\n  A["見本\n```\n### 見本の見出し\n終わり"]')
 
@@ -61,7 +68,9 @@ def test_design_diagram_labels_stay_in_the_structure_fence() -> None:
     assert "見本 ```` ### 見本の見出し" in entry
 
 
-def test_sequence_material_contains_fenced_labels_and_single_line_titles() -> None:
+def test_sequence_material_contains_fenced_labels_and_single_line_titles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     title = "入口\n### 見本の見出し"
     panel = Panel(
         "変更後",
@@ -69,16 +78,19 @@ def test_sequence_material_contains_fenced_labels_and_single_line_titles() -> No
         "  participant P2 as 宛先\n  P1->>P2: [J1] 呼び出し",
     )
     sequence = SequenceFigure((SequenceFlow(title, (panel,), None),))
-    nodes = ChangeNodes("", {})
-    for text in (
-        sequence.text(),
-        macro_compact._sequence_text(sequence, nodes),
-        macro_compact._boundary_calls(sequence, nodes),
-    ):
-        lines = text.splitlines()
-        start = next(i for i, line in enumerate(lines) if line.startswith("`````"))
+    monkeypatch.setattr(review_diagrams, "sequence_figure", lambda _review: sequence)
+    (tmp_path / "a.py").write_text("print('hello')\n", encoding="utf-8")
+    review = make_review(tmp_path, ["a.py"], kind=ReviewKind.FEATURE)
+    launches = launch_prompts(LaunchInput(AssemblyInput.load(review), MACRO))
+    [main] = [launch.text for launch in launches if launch.principle is None]
+    [p4] = [
+        launch.text for launch in launches if launch.principle == SEPARATION_OF_CONCERNS.number
+    ]
+    for prompt in (main, p4):
+        lines = prompt.splitlines()
+        start = lines.index("`````mermaid")
         end = lines.index("`````", start + 1)
-        assert any("見本 ```` ### 見本の見出し" in line for line in lines[start + 1 : end])
-        assert any("入口\\n### 見本の見出し" in line for line in lines)
+        assert lines[start + 1 : end] == panel.mermaid.splitlines()
+        assert "#### 入口\\n### 見本の見出し" in lines
         assert "### 見本の見出し" not in lines
     assert sequence.to_json()["flows"][0]["title"] == title

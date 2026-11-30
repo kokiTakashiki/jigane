@@ -27,6 +27,7 @@ from jigane.reviews.lifecycle import DeclaredInputs, create_feature_review, read
 from jigane.skills import macro
 from jigane.skills.assembly import AssemblyInput
 from jigane.skills.mcp import McpSelection, SecurityConfigError
+from jigane.storage.agent_selection import Agent
 
 DUMMY_PRIVATE_TEXT = "レビュー入力に含めないダミー文"
 
@@ -223,7 +224,7 @@ def test_mcp_guide_link_is_rejected_before_invoking(
     assert not fake.calls
     assert "シンボリックリンク" in capsys.readouterr().err
     with pytest.raises(SecurityConfigError, match="シンボリックリンク"):
-        McpSelection.load(NAMES, path.relative_to(checkout), codex_cli=True)
+        McpSelection.load(NAMES, path.relative_to(checkout), agent=Agent.CODEX)
 
 
 @pytest.mark.usefixtures("checkout")

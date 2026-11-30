@@ -13,7 +13,7 @@ from jigane.llm_runs import claude
 from jigane.llm_runs.adapter import adapter_for
 from jigane.skills.estimate_result import DiagramPolicyEstimate, Estimate
 from jigane.skills.group_expectation import GroupExpectation
-from jigane.skills.mcp import ALL_TOOLS_NOTICE, NO_MCP, McpSelection
+from jigane.skills.mcp import NO_MCP, McpSelection
 from jigane.storage.agent_selection import Agent
 
 # 群の見込みの行。値は GroupExpectation が持ち、書式はここだけに置く
@@ -94,7 +94,7 @@ class LaunchPlan:
     # 見積もりが出力と推論の分まで見込む形か（今は設計書の形だけ）
     includes_output: bool = False
     mcp: McpSelection = NO_MCP
-    codex_principles: tuple[str, ...] = ()
+    planned_principles: tuple[str, ...] = ()
     agent: Agent = Agent.CLAUDE
     policy_role: PolicyRole | None = None
 
@@ -139,7 +139,7 @@ def launch_plan(
     mcp: McpSelection = NO_MCP,
     *,
     discovery_calls: int | None = None,
-    codex_principles: tuple[str, ...] = (),
+    planned_principles: tuple[str, ...] = (),
 ) -> LaunchPlan:
     """見積もりから、確実に起動する回数を求める。群の見込みは組み立ての根が読んで渡す。"""
     # 方針は発見役の 1 回だけで検証役を持たない。他は発見役がシャードごとに 1 回で、
@@ -158,7 +158,7 @@ def launch_plan(
         expectation,
         estimate.expected_output() is not None,
         mcp=NO_MCP if group == MACRO else mcp,
-        codex_principles=codex_principles,
+        planned_principles=planned_principles,
         policy_role=None if shape is None else role_of(shape),
     )
 
@@ -177,9 +177,9 @@ def consent_text(
     label = GROUP_BY_ID[plan.group].label
     expectation = plan.expectation
     disclosure = adapter_for(plan.agent).disclosure(
-        plan.group, plan.codex_principles, plan.policy_role
+        plan.group, plan.planned_principles, plan.policy_role
     )
-    if plan.agent is Agent.CODEX:
+    if not disclosure.has_spending_limit:
         calls = f"初期の起動は {plan.minimum_calls} 回です。"
         if plan.can_increase:
             calls += "検証・採否処理などの追加起動数は指摘や実行結果によって変わります。"
@@ -190,7 +190,7 @@ def consent_text(
             *(
                 [
                     f"使う MCP: {', '.join(plan.mcp.names)}",
-                    *disclosure.mcp_notes,
+                    *disclosure.mcp_data_flow,
                 ]
                 if plan.mcp.reference_servers
                 else ["MCP は使いません。"]
@@ -208,7 +208,7 @@ def consent_text(
     )
     per_call = plan.max_budget_usd_per_call
     mcp = (
-        [f"使う MCP: {', '.join(plan.mcp.names)}", f"{ALL_TOOLS_NOTICE}。"]
+        [f"使う MCP: {', '.join(plan.mcp.names)}", f"{disclosure.mcp_notice}。"]
         if plan.mcp.servers
         else ["MCP は使いません"]
     )

@@ -110,16 +110,17 @@ def test_a_gates_file_without_a_format_is_read_as_version_1_and_stops(tmp_path: 
         load_gates(tmp_path)
 
 
-def test_a_broken_gates_version_is_a_plain_review_error(tmp_path: Path) -> None:
-    _write(tmp_path, {"format": "4", "violations": [], "warnings": []})
+@pytest.mark.parametrize("version", ["4", 4.0, True, None])
+def test_a_broken_gates_version_is_a_plain_review_error(tmp_path: Path, version: object) -> None:
+    _write(tmp_path, {"format": version, "violations": [], "warnings": []})
     with pytest.raises(ReviewError, match="整数ではありません") as caught:
         load_gates(tmp_path)
     assert not isinstance(caught.value, OlderFormatError)
 
 
-def test_unknown_version_is_an_error(tmp_path: Path) -> None:
-    _write(tmp_path, {"format": 5, "violations": [], "warnings": []})
-    with pytest.raises(ReviewError, match="バージョン"):
+def test_a_future_version_is_checked_before_gate_source(tmp_path: Path) -> None:
+    _write(tmp_path, {"format": GATES_FORMAT + 1, "violations": [], "warnings": [{"source": "x"}]})
+    with pytest.raises(ReviewError, match="jigane を新しいバージョンに更新"):
         load_gates(tmp_path)
 
 

@@ -6,9 +6,10 @@ from pathlib import Path
 
 from jigane.text.json_input import loads_bounded
 
-REFERENCE_NOTICE = "Codex CLI が選んだ MCP の資料一覧・テンプレート・本文取得を使います"
+REFERENCE_NOTICE = "Codex CLI が選んだ MCP の道具を承認なしで使い、資料を取得します"
 STARTUP_FAILURE = "Codex CLI が選択した MCP サーバに接続できませんでした"
 READ_FAILURE = "Codex CLI が MCP の資料を取得できませんでした"
+TOOL_FAILURE = "Codex CLI が MCP の呼び出しに失敗しました"
 _RESOURCE_TOOLS = frozenset(
     {"list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"}
 )
@@ -28,7 +29,7 @@ def server_override(servers: tuple[StdioServer, ...]) -> str:
     entries = (
         f"{json.dumps(server.name)}={{"
         f"command={json.dumps(str(server.executable), ensure_ascii=False)},"
-        "required=true,enabled_tools=[]}"
+        "required=true}"
         for server in servers
     )
     return "mcp_servers={" + ",".join(entries) + "}"
@@ -82,17 +83,18 @@ def read_server(event: dict[str, object]) -> str | None:
     return None
 
 
-def resource_failure(event: dict[str, object], names: set[str]) -> bool:
+def call_failure(event: dict[str, object], names: set[str]) -> str | None:
     if event.get("type") != "item.completed" or not isinstance(item := event.get("item"), dict):
-        return False
-    return (
-        item.get("type") == "mcp_tool_call"
-        and isinstance(tool := item.get("tool"), str)
-        and tool in _RESOURCE_TOOLS
-        and isinstance(server := item.get("server"), str)
-        and server in names
-        and item.get("status") == "failed"
-    )
+        return None
+    if (
+        item.get("type") != "mcp_tool_call"
+        or not isinstance(tool := item.get("tool"), str)
+        or not isinstance(server := item.get("server"), str)
+        or server not in names
+        or item.get("status") != "failed"
+    ):
+        return None
+    return READ_FAILURE if tool in _RESOURCE_TOOLS else TOOL_FAILURE
 
 
 def startup_failed(stderr: str) -> bool:

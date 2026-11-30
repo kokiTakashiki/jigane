@@ -9,6 +9,7 @@ from pathlib import Path
 
 from jigane.git.tree_files import read_input_text
 from jigane.llm_runs import adapter
+from jigane.storage.agent_selection import Agent
 from jigane.storage.store import data_home, require_private_data_home
 
 CODEX_MCP_DIRECTORY = adapter.CODEX_MCP_DIRECTORY
@@ -18,7 +19,6 @@ SecurityConfigError = adapter.SecurityConfigError
 _codex_executable = adapter.resolve_stdio_registration  # 既存のパリティ試験の差し替え口
 MCP_HOME_ENVIRONMENT = "JIGANE_MCP_HOME"
 _MCP_NAME = re.compile(r"[A-Za-z0-9_-]+")
-ALL_TOOLS_NOTICE = "Claude Code はこれらのサーバの道具をすべて承認なしで使います"
 
 
 def _registration_home() -> Path:
@@ -77,7 +77,7 @@ class McpServer:
 @dataclass(frozen=True)
 class McpSelection:
     servers: tuple[McpServer, ...] = ()
-    codex_cli: bool = False
+    agent: Agent | None = None
 
     @classmethod
     def none(cls) -> "McpSelection":
@@ -85,20 +85,19 @@ class McpSelection:
 
     @classmethod
     def load(
-        cls, names: tuple[str, ...], guide_path: Path | None = None, *, codex_cli: bool = False
+        cls, names: tuple[str, ...], guide_path: Path | None = None, *, agent: Agent | None = None
     ) -> "McpSelection":
         if any(not _MCP_NAME.fullmatch(name) for name in names):
             raise SecurityConfigError("MCP の名前は半角英数字、ハイフン、下線で指定してください")
         guide = None if guide_path is None else read_guide(guide_path, names)
         if not names:
             return cls.none()
-        agent = adapter.adapter_for_mcp(codex_cli=codex_cli)
-        paths = agent.bind_mcp(names, _registration_home(), _codex_executable)
+        paths = adapter.adapter_for(agent).bind_mcp(names, _registration_home(), _codex_executable)
         servers = tuple(
             McpServer(name, path, None if guide is None else guide[name])
             for name, path in zip(names, paths, strict=True)
         )
-        return cls(servers, codex_cli)
+        return cls(servers, agent)
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -106,8 +105,9 @@ class McpSelection:
 
     @cached_property
     def _binding(self) -> adapter.McpBinding:
-        agent = adapter.adapter_for_mcp(codex_cli=self.codex_cli)
-        return agent.mcp_launch_options(self.names, tuple(server.path for server in self.servers))
+        return adapter.adapter_for(self.agent).mcp_launch_options(
+            self.names, tuple(server.path for server in self.servers)
+        )
 
     @property
     def config_paths(self) -> tuple[Path, ...]:

@@ -6,6 +6,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from jigane.git import protected_paths
 from jigane.groups.definitions import Effort, GroupId
 from jigane.groups.policy_runs import PolicyRole
 from jigane.llm_runs.codex_mcp import StdioServer
@@ -13,6 +14,8 @@ from jigane.llm_runs.cost import Cost
 
 if TYPE_CHECKING:
     from jigane.llm_runs.claude import InvocationRecord
+
+read_path_key = protected_paths.read_path_key
 
 
 def reported_output_tokens(usage: object) -> int | None:
@@ -28,6 +31,14 @@ class LaunchBudget:
     limit_usd: float
     # CLI に渡す額。上限から次の一往復の余裕を引いてある（cli_budget_usd）
     cli_usd: float
+
+
+@dataclass(frozen=True)
+class ReadScope:
+    """起動ごとに作業木から追加で読める範囲。"""
+
+    root: Path
+    excluded_paths: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -48,7 +59,7 @@ class Invocation:
     reference_mcp: tuple[StdioServer, ...] = ()
     mcp_server_names: tuple[str, ...] = ()
     discovery_group: GroupId | None = None
-    denied_read_paths: frozenset[str] = frozenset()
+    read_scope: ReadScope | None = None
 
 
 @dataclass(frozen=True)

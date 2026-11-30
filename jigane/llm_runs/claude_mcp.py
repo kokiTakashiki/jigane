@@ -29,6 +29,7 @@ class McpOutput:
     result: dict[str, Any] | None
     failure: str | None
     invalid_stream: bool
+    started_servers: tuple[str, ...]
     read_servers: tuple[str, ...]
 
 
@@ -203,17 +204,20 @@ def inspect_output(stdout: str, max_nesting: int, selected_names: tuple[str, ...
                     failure = _TOOL_FAILURE
             case "result":
                 result = event
+    started_servers = tuple(name for name in selected_names if statuses.get(name) == "connected")
     # 起動自体が失敗した場合は、init が無くても最終結果の失敗の種類を読める。
     if result is not None and not result.get("is_error"):
         invalid_stream |= statuses.keys() != calls.selected
     reads = set(calls.reads.values()) if not invalid_stream else set()
-    read_servers = tuple(name for name in selected_names if name in statuses and name in reads)
-    return McpOutput(result, failure, invalid_stream, read_servers)
+    read_servers = tuple(name for name in started_servers if name in reads)
+    if result is not None and not result.get("is_error"):
+        invalid_stream |= started_servers != selected_names
+    return McpOutput(result, failure, invalid_stream, started_servers, read_servers)
 
 
-def reads_before_timeout(
+def inspect_before_timeout(
     stdout: bytes | str | None, max_nesting: int, selected_names: tuple[str, ...]
-) -> tuple[str, ...]:
+) -> McpOutput:
     # TimeoutExpired は text=True でもバイト列を返す。中断で途切れた行を除く。
     try:
         complete = (
@@ -222,5 +226,5 @@ def reads_before_timeout(
             else (stdout or "").rpartition("\n")[0]
         )
     except UnicodeDecodeError:
-        return ()
-    return inspect_output(complete, max_nesting, selected_names).read_servers
+        complete = ""
+    return inspect_output(complete, max_nesting, selected_names)

@@ -1,6 +1,7 @@
 import argparse
 import json
 import math
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -53,18 +54,22 @@ def test_without_yes_is_usage_error(review_name: str) -> None:
     assert fake.calls == []
 
 
+@pytest.mark.parametrize("basis", ["low", "below_estimate"])
 def test_estimate_above_max_usd_does_not_launch(
-    review_name: str, capsys: pytest.CaptureFixture[str]
+    review_name: str, capsys: pytest.CaptureFixture[str], basis: str
 ) -> None:
+    assert main(["estimate", review_name, "micro", "--json"]) == EXIT_OK
+    price = json.loads(capsys.readouterr().out)["expected"]["total_usd"]
+    limit = "0.0001" if basis == "low" else str(Decimal(str(price)).next_minus())
     fake = MicroFake({1: []})
-    code = _debug_run(review_name, "--yes", "--max-usd", "0.0001", "--json", fake=fake)
+    code = _debug_run(review_name, "--yes", "--max-usd", limit, "--json", fake=fake)
     assert code == EXIT_ESTIMATE_OVER_LIMIT
     assert fake.calls == []
     body: dict[str, Any] = json.loads(capsys.readouterr().out)
     assert body.keys() >= debug.DEBUG_RUN_JSON_KEYS
     assert body["experimental"] is True
-    assert body["max_usd"] == 0.0001
-    assert body["estimated_usd"] > 0.0001
+    assert body["max_usd"] == float(limit)
+    assert body["estimated_usd"] == price
     assert body["stopped"] == "estimate_exceeds_max_usd"
 
 
@@ -80,14 +85,24 @@ def test_invalid_max_usd_is_usage_error(review_name: str, value: str) -> None:
 def test_within_max_usd_launches_and_json_has_the_result_keys(
     review_name: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    assert main(["estimate", review_name, "micro", "--json"]) == EXIT_OK
+    price = json.loads(capsys.readouterr().out)["expected"]["total_usd"]
     fake = MicroFake({1: []})
-    code = _debug_run(review_name, "--yes", "--max-usd", "100", "--json", fake=fake)
+    code = _debug_run(
+        review_name,
+        "--yes",
+        "--max-usd",
+        str(price),
+        "--expect-agent",
+        "claude",
+        "--json",
+        fake=fake,
+    )
     assert code == EXIT_OK
     assert fake.calls != []
     body: dict[str, Any] = json.loads(capsys.readouterr().out)
     assert body["experimental"] is True
-    assert body["max_usd"] == 100
-    assert body["estimated_usd"] > 0
+    assert body["max_usd"] == body["estimated_usd"] == price > 0
     assert {"findings", "run", "totals", "failures"} <= set(body)
 
 
@@ -140,7 +155,9 @@ def test_nan_estimate_is_treated_as_over_limit_and_does_not_launch(
     code = _debug_run(review_name, "--yes", "--max-usd", "100", "--json", fake=fake)
     assert code == EXIT_ESTIMATE_OVER_LIMIT
     assert fake.calls == []
-    assert json.loads(capsys.readouterr().out)["stopped"] == "estimate_exceeds_max_usd"
+    stopped = json.loads(capsys.readouterr().out)
+    assert stopped["stopped"] == "estimate_exceeds_max_usd"
+    assert stopped["estimated_usd"] is None
 
 
 def test_clashing_json_keys_do_not_launch(

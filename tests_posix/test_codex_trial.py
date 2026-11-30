@@ -14,15 +14,14 @@ from pr_support import commit_all
 from jigane.commands import main
 from jigane.design.review_documents import create_design_doc_review
 from jigane.git import process
-from jigane.groups.definitions import MACRO, MICRO
+from jigane.groups.definitions import MACRO
 from jigane.groups.policy_runs import PolicyRole
 from jigane.llm_runs import claude, codex, pricing
 from jigane.reviews.catalog import load_review
 from jigane.reviews.resolution import resolve_review
-from jigane.skills import macro, macro_principles_run, policy_principles, sharded
+from jigane.skills import macro, macro_principles_run, policy_principles
 from jigane.skills.assembly import AssemblyInput
 from jigane.skills.launch_prompts import LaunchInput, group_launch
-from jigane.skills.mcp import NO_MCP
 from jigane.skills.policy_principle_shapes import Shape
 from jigane.storage.agent_selection import Agent, save_agent
 from tests_posix.codex_cli_support import FAKE_CODEX, fake_chatgpt_login
@@ -242,7 +241,6 @@ def _assert_failed_rerun_preserves_decision(
         (Shape.FIELD_COPIES, "P1", ("gpt-6-luna", 100, 131_430)),
         (Shape.CALLERS, "P2", ("gpt-6-luna", 100, 131_430)),
         (Shape.DISCRIMINATORS, "P3", ("gpt-6.1-terra", 1_000, 1_314_150)),
-        (Shape.SEQUENCE, "P4", ("gpt-6.2-sol", 2_000, 2_628_300)),
     ],
 )
 @pytest.mark.parametrize("execution", ["run", "debug"])
@@ -319,6 +317,34 @@ def test_codex_macro_runs_a_principle_separately(
     assert principle["cost_usd"] == pytest.approx(cost_nanos / 10**9)
 
 
+@pytest.mark.parametrize("execution", ["run", "debug"])
+def test_codex_omits_p4_from_plan_and_execution(
+    execution: str,
+    codex_trace: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(policy_principles, "present_shapes", lambda *_: {Shape.SEQUENCE})
+    args = ["octo/synthetic@sample", "macro", "--json"]
+    capsys.readouterr()
+    assert main(["estimate", *args]) == 0
+    estimate = json.loads(capsys.readouterr().out)
+    assert [row["principle"] for row in estimate["launches"]] == [None]
+    assert "設計の原則 P1〜P3 で問う" in estimate["run_guide"]["text"]
+    assert main(["debug", "prompt", *args]) == 0
+    [prompt] = json.loads(capsys.readouterr().out)["prompts"]
+    assert prompt["bytes"] == estimate["materials_bytes"]
+    command = (
+        ["run", *args]
+        if execution == "run"
+        else ["debug", "run", *args, "--yes", "--max-usd", str(estimate["expected"]["total_usd"])]
+    )
+    assert main(command) == 0
+    body = json.loads(capsys.readouterr().out)
+    assert [row["role"] for row in body["run"]["invocations"]] == ["diagram"]
+    assert codex_trace.read_text(encoding="utf-8") == "diagram\n"
+
+
 @pytest.mark.parametrize("agent", [Agent.CLAUDE, Agent.CODEX])
 def test_review_launch_uses_agent_default_and_reports_timeout(
     agent: Agent,
@@ -328,7 +354,7 @@ def test_review_launch_uses_agent_default_and_reports_timeout(
 ) -> None:
     save_agent(agent)
     binary = write_fake_claude_wrapper(codex_trace.parent)
-    monkeypatch.setenv(process.CLAUDE_BINARY_ENVIRONMENT, str(binary))
+    monkeypatch.setenv(claude.CLAUDE_BINARY_ENVIRONMENT, str(binary))
     run_resolved = process._run_resolved
     launches: list[tuple[Agent, int]] = []
 
@@ -435,19 +461,19 @@ def test_empty_macro_previews_the_same_body_and_stops_for_both_agents(
 
 
 @pytest.mark.usefixtures("synthetic_diff")
-def test_discovery_uses_normal_materials_with_compact_budget(
+def test_macro_uses_normal_materials_with_both_agent_budgets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(policy_principles, "present_shapes", lambda *_: {Shape.FIELD_COPIES})
     assembly = AssemblyInput.load(load_review(resolve_review("octo/synthetic@sample")))
-    budget = codex.review_budget(claude.RunBudget("m", 1.0, reserve_margin=False))
-    full = replace(budget, compact_materials=False)
+    full = claude.RunBudget("m", 1.0, reserve_margin=False)
+    budget = codex.review_budget(full)
 
-    compact_launch = group_launch(LaunchInput(assembly, MACRO, budget=budget))
-    compact_prompts = compact_launch.prompts()
-    assert [prompt.principle for prompt in compact_prompts] == [None, "P1"]
-    assert compact_launch.estimate().to_record()["materials_bytes"] == sum(
-        prompt.size for prompt in compact_prompts
+    codex_launch = group_launch(LaunchInput(assembly, MACRO, budget=budget))
+    codex_prompts = codex_launch.prompts()
+    assert [prompt.principle for prompt in codex_prompts] == [None, "P1"]
+    assert codex_launch.estimate().to_record()["materials_bytes"] == sum(
+        prompt.size for prompt in codex_prompts
     )
     invoke = MacroFake([])
     macro_principles_run.run_policy(
@@ -455,15 +481,11 @@ def test_discovery_uses_normal_materials_with_compact_budget(
         claude.RunSettings(budget, None, invoke, has_spending_limit=False, allow_tools=False),
     )
     assert {call.principle: call.prompt for call in invoke.calls} == {
-        prompt.principle: prompt.text for prompt in compact_prompts
+        prompt.principle: prompt.text for prompt in codex_prompts
     }
     full_prompts = group_launch(LaunchInput(assembly, MACRO, budget=full)).prompts()
     assert full_prompts[0].text == macro.remembered_prompt(assembly)
-    assert full_prompts == compact_prompts
-
-    compact_shards = sharded.plan_shards(assembly, MICRO, NO_MCP, budget)
-    full_shards = sharded.plan_shards(assembly, MICRO, NO_MCP, full)
-    assert compact_shards == full_shards
+    assert full_prompts == codex_prompts
 
 
 def test_large_codex_macro_principle_reaches_cli(
@@ -472,8 +494,13 @@ def test_large_codex_macro_principle_reaches_cli(
     monkeypatch.setattr(policy_principles, "present_shapes", lambda *_: {Shape.FIELD_COPIES})
     build = policy_principles.principle_prompts
 
-    def expanded(assembly: AssemblyInput) -> tuple[policy_principles.PrinciplePrompt, ...]:
-        return tuple(replace(item, prompt=item.prompt + "契" * 12_000) for item in build(assembly))
+    def expanded(
+        assembly: AssemblyInput, *, assigned_principles: frozenset[str] | None = None
+    ) -> tuple[policy_principles.PrinciplePrompt, ...]:
+        return tuple(
+            replace(item, prompt=item.prompt + "契" * 12_000)
+            for item in build(assembly, assigned_principles=assigned_principles)
+        )
 
     monkeypatch.setattr(policy_principles, "principle_prompts", expanded)
     args = ["octo/synthetic@sample", "macro", "--json"]

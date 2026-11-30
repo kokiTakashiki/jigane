@@ -1,10 +1,12 @@
 """端末の Codex に渡すモデル、資料参照、出力先の起動設定。"""
 
 import json
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from jigane.llm_runs import codex_mcp
+from jigane.llm_runs.invocation import ReadScope
 
 if TYPE_CHECKING:
     from jigane.llm_runs.codex import Model
@@ -35,11 +37,40 @@ _DISABLED_FEATURES = (
 )
 
 
-def _reference_config(
-    servers: tuple[codex_mcp.StdioServer, ...], directory: Path, model: "Model"
+def _read_config(
+    directory: Path, servers: tuple[codex_mcp.StdioServer, ...], scope: ReadScope | None
 ) -> list[str]:
-    config = ["-c", codex_mcp.server_override(servers)]
-    if not servers:
+    if scope is None:
+        return []
+    names = {server.name for server in servers}
+    name = "jigane_read"
+    while name in names:
+        name += "_"
+    excluded = directory / "read-exclusions.json"
+    excluded.write_text(json.dumps(sorted(scope.excluded_paths)), encoding="utf-8")
+    args = [
+        "-I",
+        "-B",
+        "-m",
+        "jigane.llm_runs.read_server",
+        str(scope.root.resolve()),
+        str(excluded),
+    ]
+    override = (
+        f"mcp_servers.{name}={{command={json.dumps(sys.executable, ensure_ascii=False)},"
+        f"args={json.dumps(args, ensure_ascii=False)},required=true,enabled_tools=[]}}"
+    )
+    return ["-c", override]
+
+
+def _reference_config(
+    servers: tuple[codex_mcp.StdioServer, ...],
+    directory: Path,
+    model: "Model",
+    scope: ReadScope | None,
+) -> list[str]:
+    config = ["-c", codex_mcp.server_override(servers), *_read_config(directory, servers, scope)]
+    if not servers and scope is None:
         return config
 
     # モデルのカタログに Code Mode や編集の道具が指定されても、資料の組み立てには要らない。
@@ -82,6 +113,7 @@ def exec_argv(
     *,
     schema: Path,
     output: Path,
+    read_scope: ReadScope | None,
 ) -> list[str]:
     return [
         "codex",
@@ -138,6 +170,6 @@ def exec_argv(
         "--output-last-message",
         str(output),
         "--json",
-        *_reference_config(servers, directory, model),
+        *_reference_config(servers, directory, model, read_scope),
         "-",
     ]

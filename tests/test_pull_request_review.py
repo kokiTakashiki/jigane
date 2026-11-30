@@ -898,6 +898,7 @@ def test_refresh_pull_request_saves_when_only_gates_change(
         renames: Mapping[str, str],
         base_root: Path | None = None,
         unreadable_segments: Sequence[Segment] = (),
+        diff_pairs: Sequence[FilePair] | None = None,
     ) -> Gates:
         gates = real(
             directory,
@@ -908,6 +909,7 @@ def test_refresh_pull_request_saves_when_only_gates_change(
             base_root=base_root,
             renames=renames,
             unreadable_segments=unreadable_segments,
+            diff_pairs=diff_pairs,
         )
         return Gates(gates.violations, (*gates.warnings, EXTRA_WARNING))
 

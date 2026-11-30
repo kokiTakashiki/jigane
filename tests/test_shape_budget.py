@@ -21,11 +21,10 @@ from jigane.groups.definitions import (
     MICRO,
     PRINCIPLE_RUNS,
     SECURITY,
-    Effort,
 )
 from jigane.groups.policy_runs import PolicyRole, PolicyShape
 from jigane.groups.viewpoints import design_principles
-from jigane.llm_runs import claude, pricing
+from jigane.llm_runs import claude, codex, pricing
 from jigane.llm_runs.defaults import resolve_run_defaults
 from jigane.llm_runs.usage_table import USAGE_CSV
 from jigane.reviews.lifecycle import Review, create_feature_review
@@ -42,6 +41,7 @@ from jigane.skills.output_estimate import (
     read_usage_csv,
     skipped_rows_message,
 )
+from jigane.storage.agent_selection import Agent, save_agent
 from jigane.storage.store import data_home
 
 pytestmark = pytest.mark.usefixtures("selected_agent")
@@ -92,16 +92,16 @@ def test_shape_defaults_come_from_the_policy_shape_and_keep_the_current_values()
 def test_default_budget_and_effort_for_every_group_and_shape() -> None:
     assert [
         (
-            resolve_run_defaults(group, None, None).effort,
-            resolve_run_defaults(group, None, None).budget.max_budget_usd,
+            resolve_run_defaults(group, None).effort,
+            resolve_run_defaults(group, None).budget.max_budget_usd,
         )
         for group in (MACRO, MICRO, SECURITY)
     ] == [("high", 0.36), (None, 0.5), (None, 0.5)]
-    assert resolve_run_defaults(MACRO, PolicyShape.DESIGN, None).budget.max_budget_usd == 0.55
+    assert resolve_run_defaults(MACRO, PolicyShape.DESIGN).budget.max_budget_usd == 0.55
 
 
 def test_only_the_diagram_shape_has_a_principle_budget() -> None:
-    diagram = resolve_run_defaults(MACRO, PolicyShape.DIAGRAM, None).budget
+    diagram = resolve_run_defaults(MACRO, PolicyShape.DIAGRAM).budget
     assert (diagram.model, diagram.max_budget_usd) == ("claude-sonnet-5-5", 0.36)
     assert diagram.principles == {
         number: claude.RunBudget(
@@ -112,9 +112,9 @@ def test_only_the_diagram_shape_has_a_principle_budget() -> None:
         )
         for number, run in PRINCIPLE_RUNS.items()
     }
-    assert resolve_run_defaults(MACRO, PolicyShape.DESIGN, None).budget.principles is None
+    assert resolve_run_defaults(MACRO, PolicyShape.DESIGN).budget.principles is None
     for group in (MACRO, MICRO, SECURITY):
-        assert resolve_run_defaults(group, None, None).budget.principles is None
+        assert resolve_run_defaults(group, None).budget.principles is None
 
 
 def test_principle_runs_match_the_principle_numbers_and_sum_to_52_cents() -> None:
@@ -125,14 +125,15 @@ def test_principle_runs_match_the_principle_numbers_and_sum_to_52_cents() -> Non
     assert total == pytest.approx(0.52)
 
 
-def test_model_and_limit_arguments_reach_all_five_diagram_launches() -> None:
-    budget = resolve_run_defaults(MACRO, PolicyShape.DIAGRAM, None, "m-override", 0.9).budget
-    assert (budget.model, budget.max_budget_usd) == ("m-override", 0.9)
+def test_explicit_limit_preserves_all_five_diagram_model_assignments() -> None:
+    budget = resolve_run_defaults(MACRO, PolicyShape.DIAGRAM, max_budget_usd=0.9).budget
+    assert (budget.model, budget.max_budget_usd) == (GROUP_BY_ID[MACRO].model, 0.9)
     assert budget.principles is not None
     assert set(budget.principles) == set(PRINCIPLE_RUNS)
-    assert set(budget.principles.values()) == {
-        claude.RunBudget("m-override", 0.9, reserve_margin=False, output_allowance_tokens=30_000)
-    }
+    for number, principle in budget.principles.items():
+        assert principle.model == PRINCIPLE_RUNS[number].model
+        assert principle.max_budget_usd == 0.9
+        assert principle.output_allowance_tokens == 30_000
 
 
 @pytest.mark.usefixtures("all_principle_shapes")
@@ -152,14 +153,39 @@ def test_default_diagram_run_uses_sonnet_for_the_diagram_and_haiku_for_the_princ
     )
 
 
-def test_model_override_replaces_the_group_default_model() -> None:
-    for group in (MACRO, MICRO, SECURITY):
-        assert resolve_run_defaults(group, None, None, "m-override").budget.model == ("m-override")
+@pytest.mark.usefixtures("all_principle_shapes")
+def test_codex_entries_use_the_same_diagram_launches(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    save_agent(Agent.CODEX)
+    monkeypatch.setattr(codex, "platform_supported", lambda: True)
+    review = create_feature_review(repo, ["docs"], "p")
+    args = [str(review.id), "macro", "--json"]
+    assert main(["estimate", *args]) == EXIT_OK
+    launches = json.loads(capsys.readouterr().out)["launches"]
+    assert main(["debug", "prompt", *args]) == EXIT_OK
+    prompts = json.loads(capsys.readouterr().out)["prompts"]
+    fake = MacroFake([])
+    assert (
+        main(["run", *args], invoke=fake, is_terminal=lambda: True, read_answer=lambda _: "y")
+        == EXIT_OK
+    )
+    assert Counter(call.prompt for call in fake.calls) == Counter(row["text"] for row in prompts)
+    models = {call.principle: codex._invocation_model(call) for call in fake.calls}
+    assert {number: (model.name, model.effort) for number, model in models.items()} == {
+        row["principle"]: (row["model"], row["effort"]) for row in launches
+    }
+    assert {number: model.name for number, model in models.items()} == {
+        None: "gpt-6.2-sol",
+        "P1": "gpt-6-luna",
+        "P2": "gpt-6-luna",
+        "P3": "gpt-6.1-terra",
+    }
 
 
-def test_without_model_override_the_budget_uses_the_group_default_model() -> None:
+def test_the_budget_uses_the_group_default_model() -> None:
     for group in (MACRO, MICRO, SECURITY):
-        assert resolve_run_defaults(group, None, None).budget.model == GROUP_BY_ID[group].model
+        assert resolve_run_defaults(group, None).budget.model == GROUP_BY_ID[group].model
 
 
 def test_resolution_order_is_argument_then_shape_then_group(
@@ -171,21 +197,19 @@ def test_resolution_order_is_argument_then_shape_then_group(
     monkeypatch.setitem(
         GROUP_BY_ID, MACRO, replace(group, shape=replace(group.shape, max_budget_usd=0.3))
     )
-    assert resolve_run_defaults(MACRO, PolicyShape.DESIGN, None).budget.max_budget_usd == 0.7
-    assert resolve_run_defaults(MACRO, None, None).budget.max_budget_usd == 0.3
+    assert resolve_run_defaults(MACRO, PolicyShape.DESIGN).budget.max_budget_usd == 0.7
+    assert resolve_run_defaults(MACRO, None).budget.max_budget_usd == 0.3
     assert (
-        resolve_run_defaults(
-            MACRO, PolicyShape.DESIGN, None, max_budget_usd=0.9
-        ).budget.max_budget_usd
+        resolve_run_defaults(MACRO, PolicyShape.DESIGN, max_budget_usd=0.9).budget.max_budget_usd
         == 0.9
     )
 
 
 def test_resolution_order_values_of_the_table() -> None:
-    assert resolve_run_defaults(MACRO, PolicyShape.DESIGN, None).budget.max_budget_usd == 0.55
-    assert resolve_run_defaults(MICRO, None, None).budget.max_budget_usd == 0.5
-    assert resolve_run_defaults(MICRO, None, None).effort is None
-    assert resolve_run_defaults(MACRO, PolicyShape.DESIGN, None).effort == "high"
+    assert resolve_run_defaults(MACRO, PolicyShape.DESIGN).budget.max_budget_usd == 0.55
+    assert resolve_run_defaults(MICRO, None).budget.max_budget_usd == 0.5
+    assert resolve_run_defaults(MICRO, None).effort is None
+    assert resolve_run_defaults(MACRO, PolicyShape.DESIGN).effort == "high"
 
 
 SETTINGS_WITH_BUDGETS = {
@@ -197,16 +221,16 @@ SETTINGS_WITH_BUDGETS = {
 
 def test_run_defaults_do_not_read_settings_json() -> None:
     plain = [
-        resolve_run_defaults(group, shape, None)
+        resolve_run_defaults(group, shape)
         for group, shape in ((MACRO, PolicyShape.DESIGN), (MACRO, None), (MICRO, None))
     ]
     write_settings(SETTINGS_WITH_BUDGETS)
     assert [
-        resolve_run_defaults(group, shape, None)
+        resolve_run_defaults(group, shape)
         for group, shape in ((MACRO, PolicyShape.DESIGN), (MACRO, None), (MICRO, None))
     ] == plain
-    assert resolve_run_defaults(SECURITY, None, None).budget.max_budget_usd == 0.5
-    assert resolve_run_defaults(MACRO, PolicyShape.DESIGN, None).effort == "high"
+    assert resolve_run_defaults(SECURITY, None).budget.max_budget_usd == 0.5
+    assert resolve_run_defaults(MACRO, PolicyShape.DESIGN).effort == "high"
 
 
 def test_settings_json_does_not_reach_the_launch(repo: Path) -> None:
@@ -262,10 +286,10 @@ def test_estimate_json_uses_the_group_limit_and_includes_the_output_part(
     repo: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     review = create_design_doc_review(repo, DOCUMENT_PATH)
-    assert main(["estimate", str(review.id), "macro", "--json", "--effort", "low"]) == EXIT_OK
+    assert main(["estimate", str(review.id), "macro", "--json"]) == EXIT_OK
     estimate = json.loads(capsys.readouterr().out)
     assert estimate["max_budget_usd_per_call"] == 0.55
-    assert estimate["effort"] == "low"
+    assert estimate["effort"] == "high"
     expected = estimate["expected"]
     assert expected["output_multiplier_source"] == MultiplierSource.DEFAULT.value
     assert expected["output_multiplier"] == DEFAULT_OUTPUT_MULTIPLIER
@@ -413,13 +437,6 @@ def test_run_warns_and_continues_when_the_expected_total_reaches_the_limit(repo:
     quiet = run_of(review, settings_for(roomy, max_budget_usd=input_usd * 1_000_000))
     assert len(roomy.calls) == 1
     assert quiet.notice is None or "出力と推論の分" not in quiet.notice
-
-
-def test_effort_option_comes_first_in_the_resolution_order() -> None:
-    assert resolve_run_defaults(MACRO, PolicyShape.DESIGN, Effort.LOW).effort is Effort.LOW
-    assert resolve_run_defaults(MICRO, None, Effort.MAX).effort is Effort.MAX
-    assert resolve_run_defaults(MACRO, PolicyShape.DESIGN, None).effort is Effort.HIGH
-    assert resolve_run_defaults(MICRO, None, None).effort is None
 
 
 def test_estimate_shows_the_skipped_usage_rows_only_when_there_are_some(

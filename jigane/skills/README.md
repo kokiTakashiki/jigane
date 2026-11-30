@@ -37,7 +37,7 @@ LLM に指摘を作らせるスキル群を持ちます。レビューの群を�
 | `assembly.AssemblyInput` | 資料の組み立てへ渡す唯一の入力です。レビューと、履歴（同じレビューの分と関連するレビューの分）を作る場所で一度だけ読んで束ね、組み立ての中では読み直しません |
 | `review_docs.read_docs_for_review` | レビューの入口で、そのレビューの読み先を決めて `repository_docs.read_repository_docs` を呼びます。PR と範囲は起点の木、ファイルと設計書は HEAD のコミットです。結果は `AssemblyInput.docs` に入れ、方針の原則の起動のプロンプトが資料の末尾に節として足します |
 | `history.history_text` | 前の回の指摘の資料を返します。同じレビューの直前の回は主張と根拠の位置の一行ずつ、それより前の回と別のレビューの回は hold と object の指摘だけを「番号 扱い 主張の先頭」の一行にして `OLDER_ROUND_LINE_LIMIT` 行で切ります。方針と実装が共有します。`shard_history_text` はシャードの雛形の `$history` に差し込む文を返します |
-| `scope.split_by_scope` | 役の出力に範囲外の印（`in_scope` と `scope_reason`）の項目を足し、それを読んで範囲外の記録を作ります。方針と、シャードに分ける群が共有します。範囲外かの判定は `findings.judge_scope` が持ちます |
+| `scope.classify` | 役の出力の範囲外の印（`in_scope` と `scope_reason`）を読み、範囲外の記録を作ります。方針と、シャードに分ける群が共有します。範囲外かの判定は `findings.judge_scope` が持ちます |
 | `disclosed.merge_groups` | 発見役が開示済みの限界として挙げた候補を nit に直し（`disclosed_as_nit`）、検めた組（`vet_groups`）ごとに一件へまとめます |
 | `bundle_disclosed.bundle_disclosed` | 開示済みの限界の nit が 2 件以上のときだけ、同じ限界を束ねる役を道具なしで一回起動し、シャードをまたぐ同じ限界を一件にします。起動の失敗と、スキーマに合わない出力のときは、まとめずに指摘をそのまま返します |
 | `config_head.config_heads_section` | 設定ファイル（justfile、Makefile、pyproject）の冒頭の宣言を、差分のシャードと反証役の資料に添えます。差分は変更の周りの数行しか渡さないためです |

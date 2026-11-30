@@ -75,40 +75,23 @@ def test_security_defaults(project: Path) -> None:
     assert reserved_settings(fake.calls) == {("claude-sonnet-5-5", None)}
 
 
-def test_overrides_apply_to_every_role(project: Path) -> None:
+@pytest.mark.usefixtures("all_principle_shapes")
+def test_budget_override_preserves_model_and_effort_for_each_role(project: Path) -> None:
     review = review_of(project)
     fake = MacroFake([discovered("M2")])
     argv = [
         "run",
         str(review.id),
         "macro",
-        "--model",
-        "claude-sonnet-5-5",
-        "--effort",
-        "low",
         "--max-budget-usd-per-call",
         "0.5",
     ]
     assert main(argv, invoke=fake) == EXIT_OK
-    assert settings(fake.calls) == {("claude-sonnet-5-5", "low", 0.5)}
-
-
-def test_effort_override_on_group_without_default(project: Path) -> None:
-    review = review_of(project)
-    clear_policy(review)
-    fake = MicroFake({1: [d_finding("D1")]})
-    assert main(["run", str(review.id), "micro", "--effort", "max"], invoke=fake) == EXIT_OK
-    assert {c.effort for c in fake.calls} == {"max"}
-
-
-def test_estimate_json_carries_the_resolved_effort(
-    project: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    review = review_of(project)
-    assert main(["estimate", str(review.id), "micro", "--effort", "low", "--json"]) == EXIT_OK
-    assert json.loads(capsys.readouterr().out)["effort"] == "low"
-    with pytest.raises(SystemExit):
-        main(["estimate", str(review.id), "micro", "--effort", "ultra"])
+    assert len(fake.calls) == 5
+    assert settings(fake.calls) == {
+        ("claude-sonnet-5-5", "high", 0.5),
+        ("claude-haiku-5-5", "high", 0.5),
+    }
 
 
 def test_estimate_reports_older_reviews_as_one_warning(
@@ -174,12 +157,10 @@ def test_estimate_shows_group_settings(
     assert f"effort: {effort or '渡さない'}" in out
 
 
-def test_run_help_is_built_from_defaults(capsys: pytest.CaptureFixture[str]) -> None:
+def test_run_help_is_built_from_budget_defaults(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit):
         main(["run", "--help"])
     out = "".join(capsys.readouterr().out.split())
-    assert "方針はclaude-sonnet-5-5" in out
-    assert "方針はhigh、実装は渡さない、セキュリティは渡さない" in out
     assert "方針は0.36USD、実装は0.5USD、セキュリティは0.5USD" in out
     assert (
         "方針の図の形は、既定では図の起動に0.36USD、"
@@ -187,15 +168,9 @@ def test_run_help_is_built_from_defaults(capsys: pytest.CaptureFixture[str]) -> 
         "原則の起動は、その原則を問える図の形があるときだけ走ります。"
         "この値を渡すと図と原則のすべての起動の上限になり、実行全体の目安は最大でこの値の5倍です"
     ) in out
-    assert (
-        "方針の図の形の原則の起動は既定でP1〜P4がclaude-haiku-5-5です。"
-        "`--model`を渡すと図と原則のすべての起動がそのモデルで走り、"
-        "上限はそのままなので、原則の起動が上限で見送られることがあります"
-    ) in out
     assert "設計書の形は起動が1回なので、この値が実行全体の目安になります" in out
     assert "上限の目安" in out
     assert "超えることがあります" in out
-    assert "方針はxhigh" not in out
 
 
 def test_run_help_explains_exit_code_3_and_keeps_the_sentence_intact(

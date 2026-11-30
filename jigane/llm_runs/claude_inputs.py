@@ -476,8 +476,7 @@ PLACEHOLDER_INPUTS: Mapping[str, tuple[ClaudeInput, ...]] = {
     ),
     "standards": _INSTRUCTIONS,
     "history_rule": _INSTRUCTIONS,
-    # macro_codex.md の役ごとの固定指示。Claude Code の起動には渡さない。
-    "role": _INSTRUCTIONS,
+    # macro_design.md、macro_diagram.md、macro_principles.md の固定指示
     "division": _INSTRUCTIONS,
     "viewpoints": _INSTRUCTIONS,
     "principles": _INSTRUCTIONS,
@@ -520,6 +519,7 @@ HEADING_INPUTS: Mapping[str, tuple[ClaudeInput, ...]] = {
     "## 出す指摘の基準": _INSTRUCTIONS,
     "## 参照の体系": _INSTRUCTIONS,
     "## 観点": _INSTRUCTIONS,
+    "### D6 の削除の確認": _INSTRUCTIONS,
     "## 原則": _INSTRUCTIONS,
     "## 進め方": _INSTRUCTIONS,
     "## 書き方": _INSTRUCTIONS,

@@ -27,7 +27,7 @@ from jigane.findings.records import (
     load_history_checked,
 )
 from jigane.flaky.gates import GATES_FILE, load_gates
-from jigane.gates.entry import GATES_FORMAT
+from jigane.gates.entry import OLDEST_GATES_FORMAT
 from jigane.judgment_map.map_kind import MAP_FILE, MAP_FORMAT
 from jigane.pull_request_context.background import BACKGROUND_FILE, BACKGROUND_FORMAT
 from jigane.pull_request_context.bots import (
@@ -82,12 +82,12 @@ def test_catalog_matches_fixtures() -> None:
     assert sorted(listed) == sorted(present)
 
 
-CURRENT_FORMATS = {
+OLDEST_READABLE_FORMATS = {
     FINDINGS_FILE: FINDINGS_FORMAT,
     HISTORY_FILE: FINDINGS_FORMAT,
     BACKGROUND_FILE: BACKGROUND_FORMAT,
     BOT_COMMENTS_FILE: BOT_COMMENTS_FORMAT,
-    GATES_FILE: GATES_FORMAT,
+    GATES_FILE: OLDEST_GATES_FORMAT,
     MAP_FILE: MAP_FORMAT,
     REVIEW_FILE: REVIEW_FORMAT,
     SELECTION_FILE: SELECTION_FORMAT,
@@ -98,12 +98,12 @@ CURRENT_FORMATS = {
 
 
 def is_older(stored: Path, file: str) -> bool:
-    """素材がその保存物を持ち、版が今の版より古い。format を持たない素材は版 1。"""
+    """素材がその保存物を持ち、版が読める最古の版より古い。format を持たない素材は版 1。"""
     path = stored / file
     if not path.is_file():
         return False
     version: int = json.loads(path.read_text(encoding="utf-8")).get("format", 1)
-    return version < CURRENT_FORMATS[file]
+    return version < OLDEST_READABLE_FORMATS[file]
 
 
 def opening_stops(stored: Path) -> bool:

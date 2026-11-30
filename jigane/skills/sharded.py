@@ -28,9 +28,11 @@ from jigane.findings.records import (
     read_stored_state,
     triaged,
 )
+from jigane.git.protected_paths import protected_read_path, read_path_key
 from jigane.groups.definitions import GROUP_BY_ID, MACRO, MICRO, GroupId
+from jigane.judgment_map.micro_selection import MICRO_DELETION_EXPLANATION
 from jigane.llm_runs import claude
-from jigane.llm_runs.defaults import resolve_run_defaults
+from jigane.llm_runs.defaults import discovery_budget, resolve_run_defaults
 from jigane.llm_runs.finding_model import RoleSpec
 from jigane.llm_runs.launch_failure import (
     DISCOVERY_ROLE,
@@ -68,6 +70,7 @@ from jigane.skills import (
     shared_rules,
 )
 from jigane.skills.assembly import AssemblyInput
+from jigane.skills.deletion_references import Side
 from jigane.skills.estimate_result import ShardedEstimate
 from jigane.skills.mcp import NO_MCP, McpSelection
 from jigane.skills.shards import Shard
@@ -163,12 +166,15 @@ class ShardedRun(pipeline.GroupRunResult[pipeline.ShardedGroupRun]):
     # 秘密のファイル名に当たるため、プロンプトに載せず送らなかったパス
     withheld: tuple[str, ...] = ()
     omissions: tuple[str, ...] = ()
+    no_micro_targets: bool = False
 
     @property
     def notice(self) -> str | None:
         notices = [drift_notice(self.drifts), withheld_notice(self.withheld)]
         if self.omissions:
-            notices.append("対象外の生成物・設定による除外: " + "、".join(self.omissions))
+            notices.append("対象から除いたファイル: " + "、".join(self.omissions))
+        if self.no_micro_targets:
+            notices.append("実装のレビューの対象がないため、発見役は起動しませんでした")
         present = [notice for notice in notices if notice]
         return "\n".join(present) if present else None
 
@@ -382,7 +388,10 @@ def build_shard_prompt(
     intro = _shard_intro(shard, group)
     match shard:
         case shards.DiffShard():
-            heads = config_head.config_heads_section(Path(review.repository_root), shard.paths)
+            heads = config_head.config_heads_section(
+                Path(review.repository_root),
+                {unit.path for unit in shard.units if unit.deletion_side is not Side.OLD},
+            )
             if heads:
                 content += "\n" + heads
         case shards.FullTextShard() | shards.DesignFileShard() | shards.DesignDocumentShard():
@@ -437,13 +446,6 @@ class PlannedShards:
     grown_unfit: bool = False
 
 
-def _discovery_budget(group: GroupId, budget: claude.RunBudget) -> claude.RunBudget:
-    # 起動用に変えたモデルと上限の余裕を、発見の分割と見送りでは通常の群の既定に戻す。
-    if budget.compact_materials:
-        return resolve_run_defaults(group, None, None, max_budget_usd=budget.max_budget_usd).budget
-    return budget
-
-
 def _any_prompt_stops(prompts: Sequence[str], budget: claude.RunBudget) -> bool:
     return any(
         budget.input_stops_run(budget.prompt_tokens(len(prompt.encode("utf-8"))))
@@ -464,18 +466,39 @@ def plan_shards(
     どのプロンプトも止まらない最小の数を選ぶ。budget が None なら増やさない。
     """
     review = assembly.review
-    basis = None if budget is None else _discovery_budget(group, budget)
+    diff_micro = group is GroupId.MICRO and review.is_diff
 
-    def planned(limit: int) -> PlannedShards:
-        plan = shards.build_plan(review, group, limit)
-        concern_list = [shard_concerns(group, review, shard) for shard in plan.shards]
-        prompts = tuple(build_shard_prompts(group, assembly, plan.shards, concern_list, mcp))
-        return PlannedShards(plan, tuple(concern_list), prompts)
+    def make_plan() -> PlannedShards:
+        initial = shards.build_plan(review, group, include_deletions=diff_micro)
 
-    def stops(candidate: PlannedShards) -> bool:
-        return basis is not None and _any_prompt_stops(candidate.prompts, basis)
+        def planned(limit: int) -> PlannedShards:
+            if limit == shards.MAX_SHARDS:
+                plan = initial
+            elif diff_micro:
+                # 旧木の参照を探し直さず、同じ単位を分け直す。
+                plan = replace(
+                    initial,
+                    shards=tuple(
+                        shards.assign_shards(list(initial.units), shards.DiffShard, limit)
+                    ),
+                )
+            else:
+                plan = shards.build_plan(review, group, limit)
+            concern_list = [shard_concerns(group, review, shard) for shard in plan.shards]
+            prompts = tuple(build_shard_prompts(group, assembly, plan.shards, concern_list, mcp))
+            return PlannedShards(plan, tuple(concern_list), prompts)
 
-    return _grow_shard_plan(planned, stops)
+        def stops(candidate: PlannedShards) -> bool:
+            return budget is not None and _any_prompt_stops(candidate.prompts, budget)
+
+        return _grow_shard_plan(planned, stops)
+
+    if diff_micro:
+        # 同意と実行の間でも、同じ資料とプロンプトを使う。
+        return assembly.remember(
+            (plan_shards, mcp, budget, bool(budget and budget.explicit_limit)), make_plan
+        )
+    return make_plan()
 
 
 def _grow_shard_plan(
@@ -505,16 +528,18 @@ def estimate_sharded[E: ShardedEstimate](
     review = assembly.review
     planned = plan_shards(assembly, group, mcp, budget)
     plan = planned.plan
+    if plan.removal_without_targets is not None:
+        note += f"\n警告: {MICRO_DELETION_EXPLANATION.text}"
     prompts = planned.prompts
     sizes = [shard.size for shard in plan.shards]
     # 見積もりの課金の式は、実行前の検査と同じ組から引く。組が渡されない呼び出しは群の既定
-    tokens_basis = budget or resolve_run_defaults(group, None, None).budget
+    tokens_basis = budget or resolve_run_defaults(group, None).budget
     return estimate_type(
         discovery_input_tokens=tokens_basis.prompt_tokens(sum(sizes)),
         past_run=pipeline.past_run(review, group),
         note=note,
         policy_notice=order.policy_notice(review),
-        target_files=len(plan.units),
+        target_files=len(plan.target_paths),
         shard_bytes=tuple(sizes),
         prompt_bytes=tuple(len(prompt.encode("utf-8")) for prompt in prompts),
     )
@@ -642,21 +667,40 @@ def _model_written_only(finding: dict[str, Any], finder_keys: frozenset[str]) ->
     return {key: value for key, value in finding.items() if key in finder_keys}
 
 
+@dataclass(frozen=True)
+class _Candidate:
+    finding: dict[str, Any]
+    evidence: shard_material.DeletionEvidence | None
+
+
 def _prepare(
     results: list[_ShardResult],
-    shard_list: Sequence[Shard],
+    plan: shards.ShardPlan,
     working_directory: Path,
     drops: pipeline.DropCounts,
     sent_concerns: list[tuple[PassedConcern, ...]],
     *,
     finder_keys: frozenset[str],
-) -> tuple[list[dict[str, Any]], int]:
-    candidates: list[dict[str, Any]] = []
+) -> tuple[list[_Candidate], int]:
+    candidates: list[_Candidate] = []
     outside = 0
+    deletions = shard_material.deletion_paths(plan.units, working_directory)
+    excluded = {
+        read_path_key(path)
+        for pair in plan.excluded_pairs
+        for path in (pair.old_path, pair.new_path)
+        if path is not None
+    }
     for result in results:
         if result.discovered is None:
             continue
-        paths = shards.scope_paths(shard_list[result.shard_index])
+        shard = plan.shards[result.shard_index]
+        paths = shards.scope_paths(shard)
+        evidence = (
+            shard_material.deletion_evidence(shard.units, working_directory, deletions)
+            if deletions
+            else None
+        )
         prepared = pipeline.prepare_candidates(
             [_model_written_only(finding, finder_keys) for finding in result.discovered],
             working_directory,
@@ -664,15 +708,56 @@ def _prepare(
             drops=drops,
         )
         for finding in map(disclosed.disclosed_as_nit, prepared):
-            if _in_scope(finding, paths):
-                candidates.append(
+            locations = finding["evidence"]
+            deletion_evidence = evidence if evidence and evidence.applies(locations) else None
+            if not _in_scope(finding, paths) or any(
+                read_path_key(location["path"]) in excluded
+                or (deletion_evidence is not None and protected_read_path(location["path"]))
+                for location in locations
+            ):
+                outside += 1
+                continue
+            candidates.append(
+                _Candidate(
                     _drop_unsent_concern(
                         finding, sent_concerns[result.shard_index], result.shard_index + 1
-                    )
+                    ),
+                    deletion_evidence,
                 )
-            else:
-                outside += 1
+            )
     return candidates, outside
+
+
+@dataclass
+class _CandidateSplit:
+    to_verify: list[dict[str, Any]] = field(default_factory=list)
+    nits: list[dict[str, Any]] = field(default_factory=list)
+    out_of_scope: list[dict[str, Any]] = field(default_factory=list)
+    dropped: int = 0
+    evidence_by_candidate: dict[int, shard_material.DeletionEvidence] = field(default_factory=dict)
+
+    def evidence_for(self, candidate: dict[str, Any]) -> shard_material.DeletionEvidence | None:
+        return self.evidence_by_candidate.get(id(candidate))
+
+
+def _split_candidates(candidates: list[_Candidate], review_scope: set[str]) -> _CandidateSplit:
+    """範囲外と nit は検証を省く。削除の根拠はどちらも担当の提示行を要る。"""
+    result = _CandidateSplit()
+    for item in candidates:
+        finding, evidence = item.finding, item.evidence
+        scoped = scope.classify(finding, review_scope)
+        if isinstance(scoped, scope.InScope) and finding["severity"] != "nit":
+            result.to_verify.append(scoped.candidate)
+            if evidence is not None:
+                # 内容が同じ候補でも、発見したシャードの根拠だけを使う。
+                result.evidence_by_candidate[id(scoped.candidate)] = evidence
+        elif evidence is not None and not evidence.excerpts(finding["evidence"]):
+            result.dropped += 1
+        elif isinstance(scoped, scope.OutOfScope):
+            result.out_of_scope.append(scoped.shaped())
+        else:
+            result.nits.append(scoped.candidate)
+    return result
 
 
 def _changes_with_config_heads(
@@ -683,9 +768,10 @@ def _changes_with_config_heads(
         # 全文と設計書の計画は改名の組を持たず、ファイルを冒頭ごと渡している
         return adversarial.VerificationChanges(macro.changes_prompt_text(review), frozenset())
     if changes is None:
-        changes = macro.verifier_changes(review)
+        changes = _diff_verification_changes(review, plan)
     heads = config_head.config_heads_section(
-        Path(review.repository_root), [unit.path for unit in plan.units]
+        Path(review.repository_root),
+        {unit.path for unit in plan.units if unit.deletion_side is not Side.OLD},
     )
     return replace(changes, text=f"{changes.text}\n\n{heads}") if heads else changes
 
@@ -709,28 +795,45 @@ def _static_changes(shard_list: Sequence[Shard], candidates: list[dict[str, Any]
 type VerificationBody = adversarial.VerificationChanges | Callable[[list[dict[str, Any]]], str]
 
 
+def _diff_verification_changes(
+    review: Review, plan: shards.ShardPlan
+) -> adversarial.VerificationChanges:
+    if plan.excluded_pairs:
+        return macro.verifier_changes(review, excluded_pairs=plan.excluded_pairs)
+    return macro.verifier_changes(review)
+
+
 def _static_verification_inputs(
-    review: Review, plan: shards.ShardPlan, group: GroupId, *, allow_tools: bool
+    review: Review,
+    plan: shards.ShardPlan,
+    group: GroupId,
+    settings: claude.RunSettings,
+    changes: adversarial.VerificationChanges | None,
 ) -> tuple[VerificationBody, shard_material.EvidenceLines | None] | None:
-    if allow_tools:
+    if not plan.shards or (settings.allow_tools and not settings.static_verification):
         return None
     if plan.kind is not shards.ShardPlanKind.DIFF:
         return lambda candidates: _static_changes(plan.shards, candidates), None
     try:
-        changes = _changes_with_config_heads(review, plan)
+        changes = _changes_with_config_heads(review, plan, changes)
         return changes, shard_material.presented_lines(plan.units, changes.text)
     except ValueError as error:
         raise discovery_errors.DiscoveryError(group, str(error)) from error
 
 
-def _claude_diff_inputs(
-    review: Review, plan: shards.ShardPlan, settings: claude.RunSettings
+def _scoped_diff_inputs(
+    review: Review, plan: shards.ShardPlan, group: GroupId, settings: claude.RunSettings
 ) -> tuple[claude.RunSettings, adversarial.VerificationChanges | None]:
     if not (plan.shards and settings.allow_tools and plan.kind is shards.ShardPlanKind.DIFF):
         return settings, None
     # 起動時の拒否と判定役の抜粋は、同じ差分の除外結果を使う。
-    changes = macro.verifier_changes(review)
-    return replace(settings, denied_read_paths=changes.excluded_excerpt_paths), changes
+    try:
+        changes = _diff_verification_changes(review, plan)
+    except ValueError as error:
+        raise discovery_errors.DiscoveryError(group, str(error)) from error
+    return replace(
+        settings, denied_read_paths=settings.denied_read_paths | changes.excluded_excerpt_paths
+    ), changes
 
 
 def run_sharded(
@@ -743,14 +846,12 @@ def run_sharded(
     started = time.monotonic()
     working_directory = Path(review.repository_root)
     # 起動に USD 上限を渡せない場合も、発見の見送りには共通の上限を使う。
-    discovery_settings = (
-        replace(
-            settings,
-            budget=_discovery_budget(spec.group, settings.budget),
-            has_spending_limit=True,
-        )
-        if settings.budget.compact_materials
-        else settings
+    discovery_settings = replace(
+        settings,
+        budget=discovery_budget(
+            spec.group, settings.budget, has_spending_limit=settings.has_spending_limit
+        ),
+        has_spending_limit=True,
     )
     planned = plan_shards(assembly, spec.group, spec.mcp, discovery_settings.budget)
     plan = planned.plan
@@ -767,10 +868,10 @@ def run_sharded(
                     spec.group, check.stop.message() + UNFIT_GUIDE, check.stop
                 )
 
+    settings, live_changes = _scoped_diff_inputs(review, plan, spec.group, settings)
     static_verification = _static_verification_inputs(
-        review, plan, spec.group, allow_tools=settings.allow_tools
+        review, plan, spec.group, settings, live_changes
     )
-    settings, live_changes = _claude_diff_inputs(review, plan, settings)
     sent_concerns = [item.passed for item in planned.concerns]
     results: list[_ShardResult] = []
     if total:
@@ -796,7 +897,7 @@ def run_sharded(
     drops = pipeline.DropCounts()
     candidates, outside = _prepare(
         results,
-        shard_list,
+        plan,
         working_directory,
         drops,
         sent_concerns,
@@ -807,33 +908,29 @@ def run_sharded(
     # 範囲外の指摘も検証役にかけない。方針の群は検証を行わず、
     # 範囲外は直す前に人が判断する印なので、
     # 検証の費用に見合わない。adjudication が None の範囲外のまま示す。
-    review_scope = scope_files(review)
-    split = scope.split_by_scope(candidates, review_scope)
-    out_of_scope_candidates = [outside.shaped() for outside in split.out_of_scope]
-    in_scope_candidates = split.in_scope
-    nit_candidates = [c for c in in_scope_candidates if c["severity"] == "nit"]
-    to_verify = [c for c in in_scope_candidates if c["severity"] != "nit"]
+    split = _split_candidates(candidates, scope_files(review))
 
     changes, presented_lines = static_verification or (
-        _changes_with_config_heads(review, plan, live_changes) if to_verify else "",
+        _changes_with_config_heads(review, plan, live_changes) if split.to_verify else "",
         None,
     )
 
     outcome = adversarial.verify(
-        to_verify,
+        split.to_verify,
         group=spec.group,
         changes=changes,
         working_directory=working_directory,
         settings=settings,
         presented_lines=presented_lines,
+        deletion_evidence_for=split.evidence_for,
     )
 
     kept = pipeline.keep_valid(
         review,
         [
             *(pipeline.ValidatedCandidate(v.candidate, v.adjudication) for v in outcome.findings),
-            *(pipeline.ValidatedCandidate(c, None) for c in nit_candidates),
-            *(pipeline.ValidatedCandidate(c, None) for c in out_of_scope_candidates),
+            *(pipeline.ValidatedCandidate(c, None) for c in split.nits),
+            *(pipeline.ValidatedCandidate(c, None) for c in split.out_of_scope),
         ],
         drops,
         lambda candidate: {
@@ -872,7 +969,7 @@ def run_sharded(
 
     failed_indexes = {r.shard_index for r in failed}
     incomplete_paths = {unit.path for i in failed_indexes for unit in shard_list[i].units}
-    reviewed_files = sum(unit.path not in incomplete_paths for unit in plan.units)
+    reviewed_files = len(plan.target_paths - incomplete_paths)
     records = [
         pipeline.stored_invocation(
             DISCOVERY_ROLE,
@@ -912,7 +1009,7 @@ def run_sharded(
                 else {"disclosed_bundling": bundled.to_dict()}
             ),
         },
-        dropped_outside_shard=outside,
+        dropped_outside_shard=outside + split.dropped,
         failed_splits=outcome.failed_splits,
         launch_failures=(
             *(r.failure for r in failed if r.failure is not None),
@@ -922,7 +1019,7 @@ def run_sharded(
         mcp=pipeline.McpRecord(spec.mcp.names),
         shards=total,
         succeeded_shards=total - len(failed),
-        target_files=len(plan.units),
+        target_files=len(plan.target_paths),
         reviewed_files=reviewed_files,
         budget_stops=(
             *(stop.stored() for stop in stops),
@@ -935,4 +1032,11 @@ def run_sharded(
         pipeline.save_run(
             review, GroupResult(findings, selection.theme_update), run_state, spec.group
         )
-    return ShardedRun(findings, run_state, plan.drifts, plan.withheld, plan.omissions)
+    return ShardedRun(
+        findings,
+        run_state,
+        plan.drifts,
+        plan.withheld,
+        plan.omissions,
+        no_micro_targets=spec.group is GroupId.MICRO and review.is_diff and not plan.units,
+    )

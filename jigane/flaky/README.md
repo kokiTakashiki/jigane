@@ -11,8 +11,8 @@
 | `detector.detect_source` | 一つのファイルを検出します（`jigane: allow-flaky` の注記による除外も扱います） |
 | `checks.CHECKS` | query の結果に掛ける検査を、名前から関数への対応で持ちます |
 | `target.resolve` | 通信の宛先がローカルか、ローカルの外か、確かめられないかを、同じファイルの中で判定します |
-| `gates.update_gates` | 検出をやり直し、番号を割り当てて、`gates.json`（版 4）に保存します。読めない記述の警告も同じ列に足します |
-| `gates.load_gates` | 保存した `gates.json` を読み込みます。現行の版でなければ止めます |
+| `gates.update_gates` | 検出をやり直して番号を割り当て、`gates.json`（版 5）に保存します。読めない記述と実装レビューの対象選定の警告も同じ列に足します |
+| `gates.load_gates` | 保存した `gates.json` の版 4 と 5 を読み込みます |
 | `finding.to_finding` | 検出一件を区分と説明つきの `Finding` にします。`jigane flaky` の終了コードと、テキストと JSON の出力は、ここから引きます |
 | `explanation.explain` | ゲート違反の説明（懸念、理由、直す向き）の三つの文を、目録の項目から組み立てます。返信の文面とレポートはここ以外で文を組みません |
 

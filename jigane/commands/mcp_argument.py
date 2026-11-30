@@ -6,6 +6,7 @@ from pathlib import Path
 
 from jigane.groups.definitions import GroupId
 from jigane.skills.mcp import McpSelection
+from jigane.storage.agent_selection import Agent
 
 
 def add_mcps_argument(parser: argparse.ArgumentParser) -> None:
@@ -37,7 +38,7 @@ def load_mcp_selection(
     group: GroupId,
     guide_path: Path | None = None,
     *,
-    codex_cli: bool = False,
+    agent: Agent | None = None,
 ) -> McpSelection:
     mcps = tuple(dict.fromkeys(mcp_names))
     if mcps and group != GroupId.SECURITY:
@@ -47,4 +48,4 @@ def load_mcp_selection(
         raise ValueError(
             f"--mcp-guide はセキュリティの群だけが受け付けます（指定した群: {group}）"
         )
-    return McpSelection.load(mcps, guide_path, codex_cli=codex_cli)
+    return McpSelection.load(mcps, guide_path, agent=agent)

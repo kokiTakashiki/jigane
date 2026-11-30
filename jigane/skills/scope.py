@@ -44,12 +44,6 @@ class OutOfScope:
         return shaped
 
 
-@dataclass(frozen=True)
-class ScopeSplit:
-    in_scope: tuple[dict[str, Any], ...]
-    out_of_scope: tuple[OutOfScope, ...]
-
-
 def conclusion_of(candidate: dict[str, Any]) -> ScopeConclusion:
     """役の出力の in_scope と scope_reason を、結論の型へ直す。この読み替えはここだけで行う。"""
     in_scope = candidate.get(KEY_IN_SCOPE)
@@ -71,16 +65,3 @@ def classify(candidate: dict[str, Any], scope: set[str]) -> InScope | OutOfScope
     if record is None:
         return InScope(stripped)
     return OutOfScope(stripped, record)
-
-
-def split_by_scope(candidates: list[dict[str, Any]], scope: set[str]) -> ScopeSplit:
-    """候補の並びを一度だけ走査して、範囲内と範囲外に分ける。順序は保つ。"""
-    in_scope: list[dict[str, Any]] = []
-    out_of_scope: list[OutOfScope] = []
-    for candidate in candidates:
-        match classify(candidate, scope):
-            case InScope(stripped):
-                in_scope.append(stripped)
-            case OutOfScope() as outside:
-                out_of_scope.append(outside)
-    return ScopeSplit(tuple(in_scope), tuple(out_of_scope))

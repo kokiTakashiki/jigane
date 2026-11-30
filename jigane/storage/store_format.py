@@ -69,19 +69,23 @@ def require_current_version(
     raw: Mapping[str, Any],
     *,
     current: int,
+    oldest: int | None = None,
     rebuild_hint: str = REVIEW_REBUILD_HINT,
 ) -> dict[str, Any]:
-    """最上位が辞書の保存物の版が current と一致することを確かめ、format を除いた辞書を返す。
+    """保存物が対応する版か確かめ、format を除いた辞書を返す。
 
+    oldest を指定した場合は oldest から current まで読み、それ以外は current だけを読む。
     古い版は OlderFormatError、新しすぎる版と壊れた版は check_readable_version と同じ文で止める。
     format を持たない辞書は版 1 と読む。
     """
     version = stored_version(raw)
-    if classify_version(version, current) is FormatState.OLDER:
+    minimum = current if oldest is None else oldest
+    if classify_version(version, minimum) is FormatState.OLDER:
+        readable = f"{current} だけ" if minimum == current else f"{minimum} から {current} まで"
         raise OlderFormatError(
             f"このレビューは古い形式のため、この jigane では開けません"
             f"（{file} の構造のバージョンは {version} で、"
-            f"この jigane が読めるのは {current} だけです）。{rebuild_hint}"
+            f"この jigane が読めるのは {readable}です）。{rebuild_hint}"
         )
     check_readable_version(file, version, current)
     return {key: item for key, item in raw.items() if key != "format"}

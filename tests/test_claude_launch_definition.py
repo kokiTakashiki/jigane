@@ -14,7 +14,7 @@ from typing import Any
 from ruamel.yaml import YAML
 from script_loader import import_script
 
-from jigane.git.process import LAUNCHABLE_EXECUTABLES, _is_claude
+from jigane.git.process import LAUNCHABLE_EXECUTABLES
 
 ROOT = Path(__file__).resolve().parent.parent
 PROCESS_PATH = ROOT / "jigane" / "git" / "process.py"
@@ -89,7 +89,7 @@ def test_rule_names_are_defined_in_code() -> None:
 
     assert "run_claude_resolved" in identifiers
     assert "claude_binary" in calls
-    assert identifiers <= _top_level_functions(PROCESS_PATH)
+    assert identifiers <= _top_level_functions(CLAUDE_PATH)
     assert calls <= _top_level_functions(CLAUDE_PATH)
 
 
@@ -102,7 +102,6 @@ def test_rule_refused_strings_match_the_claude_name_in_code() -> None:
     }
 
     assert matched == {"claude", "claude.exe"}
-    assert all(_is_claude([name]) for name in matched)
 
 
 def test_rule_ignores_exist() -> None:
@@ -121,9 +120,10 @@ def test_egress_launchers_cover_every_process_launcher() -> None:
     assert {
         "run_resolved",
         "run_command",
-        "run_claude_resolved",
     } <= launchers
-    assert launchers <= set(checker.LAUNCHERS)
+    assert {*launchers, "_run_resolved", "run_claude_resolved", "run_codex_resolved"} <= set(
+        checker.LAUNCHERS
+    )
 
 
 def test_launchable_executables_match_the_egress_check() -> None:

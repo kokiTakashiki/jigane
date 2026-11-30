@@ -5,6 +5,7 @@
 
 import argparse
 import json
+import math
 import sys
 from decimal import Decimal
 from typing import NoReturn, TypedDict
@@ -17,8 +18,7 @@ from jigane.commands.group_argument import add_group_argument
 from jigane.commands.mcp_argument import add_mcps_argument
 from jigane.commands.output import print_lines
 from jigane.commands.subcommands import run as run_subcommand
-from jigane.groups.definitions import Effort
-from jigane.llm_runs import codex
+from jigane.llm_runs.adapter import NO_SPENDING_LIMIT, adapter_for
 from jigane.repository_docs.settings import settings_path
 from jigane.storage import store
 from jigane.storage.agent_selection import Agent
@@ -43,7 +43,6 @@ class DebugStoppedJson(DebugRunAdded):
 
 
 DEBUG_RUN_JSON_KEYS = frozenset(DebugRunAdded.__annotations__)
-CODEX_DEBUG_MAX_USD = Decimal(1)
 PROVISIONAL_NOTICE = "出力は暫定で、jigane の版で変わることがあります"
 RUN_NOTICE = (
     "実験的な口です。AI の道具がこれを使うときは、`jigane estimate` の見積もりの額を"
@@ -61,7 +60,7 @@ class _UsageExitParser(argparse.ArgumentParser):
 
 
 def _max_usd(text: str) -> Decimal:
-    # Claude の入力検査を保ち、Codex の見積もりとの照合には元の十進表現を使う。
+    # 上限との照合では、入力された十進表現を保つ。
     positive_finite_usd(text)
     return Decimal(text)
 
@@ -86,8 +85,8 @@ def register(subparsers: "argparse._SubParsersAction[argparse.ArgumentParser]") 
         help=RUN_NOTICE,
         description=RUN_NOTICE,
         epilog=(
-            "Codex CLI は保存済みの ChatGPT ログインを使います。"
-            "Codex の非対話実行では MCP を使えません。"
+            f"Codex CLI は保存済みの ChatGPT ログインを使います。{NO_SPENDING_LIMIT}。"
+            "MCP を指定すると、セキュリティの発見役で選択したサーバーを必須にします。"
             "終了コード: --yes と --max-usd の片方が無いか --max-usd の値が不正なら 64、"
             "上限の事前判定で止まれば 2、実行後は run と同じ 0、2、3。"
         ),
@@ -103,19 +102,15 @@ def register(subparsers: "argparse._SubParsersAction[argparse.ArgumentParser]") 
         "--max-usd",
         type=_max_usd,
         default=None,
-        help=(
-            "実行前に指定した群の見込みと照合します。"
-            f"Codex は {CODEX_DEBUG_MAX_USD:g} USD 以下です"
-        ),
+        help="実行前に指定した群の見込みと照合します。実際の費用は指定額を超えることがあります",
     )
-    run_parser.add_argument("--effort", type=Effort, choices=list(Effort), default=None)
     run_parser.add_argument(
         "--expect-agent", type=Agent, choices=list(Agent), help=argparse.SUPPRESS
     )
     add_mcps_argument(run_parser)
     run_parser.add_argument("--json", action="store_true")
-    # `jigane run` の準備の処理を共有するため、受けない引数は既定値で埋める
-    run_parser.set_defaults(handler=run_run, model=None, max_budget_usd_per_call=None)
+    # `jigane run` と準備を共有する。debug run は群の上限を使う。
+    run_parser.set_defaults(handler=run_run, max_budget_usd_per_call=None)
     stats_parser = actions.add_parser(
         "stats", help=f"置き場の全レビューの数と札をまとめます。{PROVISIONAL_NOTICE}"
     )
@@ -158,7 +153,7 @@ def clashing_json_keys() -> list[str]:
     return sorted(DEBUG_RUN_JSON_KEYS & run_subcommand.RUN_JSON_KEYS)
 
 
-def added_json(max_usd: float, estimated_usd: float) -> DebugRunAdded:
+def added_json(max_usd: float, estimated_usd: float | None) -> DebugRunAdded:
     return DebugRunAdded(max_usd=max_usd, estimated_usd=estimated_usd, experimental=True)
 
 
@@ -171,8 +166,12 @@ def debug_run_json(body: run_subcommand.RunJson, added: DebugRunAdded) -> DebugR
 
 
 def run_run(args: argparse.Namespace, context: Context) -> int:
-    if error := _run_argument_error(args):
-        print(f"jigane: {error}", file=sys.stderr)
+    if not args.yes or args.max_usd is None:
+        print(
+            "jigane: debug run は非対話のための口です。"
+            "--yes と --max-usd <額> を両方渡してください",
+            file=sys.stderr,
+        )
         return EXIT_USAGE
     # 群の実行より前に確かめる。重なったまま走らせると、実行の後に本体を組めず費用だけが残る
     if clash := clashing_json_keys():
@@ -181,55 +180,32 @@ def run_run(args: argparse.Namespace, context: Context) -> int:
             file=sys.stderr,
         )
         return EXIT_USAGE
-    is_codex = args.agent is Agent.CODEX
-    if is_codex and args.max_usd > CODEX_DEBUG_MAX_USD:
-        return _stop_above_codex_limit(args)
     prepared = run_subcommand.prepare_run(args, context)
-    return _run_estimated(args, prepared, is_codex=is_codex)
+    return _run_estimated(args, prepared)
 
 
-def _run_estimated(
-    args: argparse.Namespace, prepared: run_subcommand.PreparedRun, *, is_codex: bool
-) -> int:
+def _run_estimated(args: argparse.Namespace, prepared: run_subcommand.PreparedRun) -> int:
     expectation = prepared.plan.expectation
     if expectation is None:
         raise ValueError("費用の見込みがないため debug run を実行できません")
     estimated = expectation.total_usd
-    max_usd = float(args.max_usd)
-    added = added_json(max_usd, estimated)
-    # nan を超過の側に倒すため、否定の形で比べる
-    if not (estimated <= max_usd) or (is_codex and Decimal(str(estimated)) > args.max_usd):
+    comparable = math.isfinite(estimated)
+    added = added_json(float(args.max_usd), estimated if comparable else None)
+    if not comparable or Decimal(str(estimated)) > args.max_usd:
+        reason = (
+            f"群の見込み {estimated} USD が --max-usd {args.max_usd} USD を超えるので"
+            if comparable
+            else "群の見込みを有限の額で示せないので"
+        )
         print(
-            f"jigane: 群の見込み {estimated} USD が --max-usd {args.max_usd} USD を"
-            "超えるので、起動しません",
+            f"jigane: {reason}、起動しません",
             file=sys.stderr,
         )
         if args.json:
             run_subcommand.print_run_json(stopped_json(added))
         return EXIT_ESTIMATE_OVER_LIMIT
-    if is_codex:
-        codex.check_chatgpt_login()
+    adapter_for(args.agent).check_auth()
     return _execute(prepared, added, as_json=args.json)
-
-
-def _run_argument_error(args: argparse.Namespace) -> str | None:
-    if not args.yes or args.max_usd is None:
-        return "debug run は非対話のための口です。--yes と --max-usd <額> を両方渡してください"
-    if args.agent == Agent.CODEX and (args.mcps or args.mcp_guide is not None):
-        return codex.NO_DEBUG_MCP
-    return None
-
-
-def _stop_above_codex_limit(args: argparse.Namespace) -> int:
-    print(
-        "jigane: Codex の非対話実行には "
-        f"{CODEX_DEBUG_MAX_USD:g} USD 以下の上限を指定してください。送信しません",
-        file=sys.stderr,
-    )
-    if args.json:
-        added = DebugRunAdded(max_usd=float(args.max_usd), estimated_usd=None, experimental=True)
-        run_subcommand.print_run_json(DebugStoppedJson(**added, stopped="confirmation_required"))
-    return EXIT_ESTIMATE_OVER_LIMIT
 
 
 def _execute(prepared: run_subcommand.PreparedRun, added: DebugRunAdded, *, as_json: bool) -> int:

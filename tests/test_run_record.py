@@ -1,13 +1,16 @@
 import json
 import os
 from collections.abc import Callable, Mapping
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import pytest
+from fakes import MicroFake
 from run_record_support import dead_pid, read, settings
 
 from jigane.commands import main
+from jigane.commands.exit_codes import EXIT_OK, EXIT_PROCESSING_FAILURE
 from jigane.findings.records import IN_PROGRESS_FILE
 from jigane.groups.definitions import MACRO, MICRO
 from jigane.llm_runs import claude
@@ -18,6 +21,26 @@ from jigane.storage.review_error import ReviewError
 from jigane.storage.store_format import OlderFormatError
 
 pytestmark = pytest.mark.usefixtures("selected_agent")
+
+
+@pytest.mark.parametrize("ran_at", ["2026-01-01T00:00:00+00:00", "not-a-timestamp"])
+def test_run_that_saves_no_result_preserves_the_previous_stamp(
+    ran_at: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "sample.py").write_text("value = 1\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    review = create_feature_review(tmp_path, ["sample.py"], name="previous")
+    args = ["run", str(review.id), "micro", "--json"]
+    fake = MicroFake({1: []})
+    run_cli = partial(main, invoke=fake, is_terminal=lambda: True, read_answer=lambda _: "y")
+    assert run_cli(args) == EXIT_OK
+    path = review.id.directory() / "runs.json"
+    previous = json.loads(path.read_text("utf-8"))
+    previous["micro"]["ran_at"] = ran_at
+    path.write_text(json.dumps(previous), encoding="utf-8")
+    assert run_cli([*args, "--max-budget-usd-per-call", "0.000001"]) == EXIT_PROCESSING_FAILURE
+    assert len(fake.calls) == 1
+    assert json.loads(path.read_text("utf-8")) == previous
 
 
 @pytest.fixture

@@ -138,6 +138,7 @@ LAUNCHERS = frozenset(
         "run_command",
         "run_command_bytes",
         "run_resolved",
+        "_run_resolved",
         "run_claude_resolved",
         "run_codex_resolved",
     }
@@ -152,6 +153,14 @@ LAUNCHABLE_EXECUTABLES = frozenset({"git", "gh"})
 GH_MODULE = "jigane.pull_request_context.gh"
 CLAUDE_MODULE = "jigane.llm_runs.claude"
 CODEX_MODULE = "jigane.llm_runs.codex"
+AGENT_LAUNCH_SCOPES = {
+    "_run_resolved": {
+        (CLAUDE_MODULE, "run_claude_resolved"),
+        (CLAUDE_MODULE, "_require_claude_version"),
+        (CODEX_MODULE, "run_codex_resolved"),
+    },
+    "run_codex_resolved": {(CODEX_MODULE, scope) for scope in ("run", "_require_chatgpt_login")},
+}
 
 
 def _module_name(root: Path, path: Path) -> str:
@@ -681,9 +690,11 @@ def check_commands(root: Path) -> list[str]:
         for node, scope in _scopes(tree):
             if isinstance(node, ast.Call) and _callee_name(node) in LAUNCHERS:
                 callee_ids.add(id(node.func))
-                if _callee_name(node) == "run_codex_resolved":
-                    if module != CODEX_MODULE or scope not in {"run", "_require_chatgpt_login"}:
-                        problems.append(f"{where}:{node.lineno}: Codex の起動口の外から呼んでいる")
+                if (allowed := AGENT_LAUNCH_SCOPES.get(_callee_name(node))) is not None:
+                    if (module, scope) not in allowed:
+                        problems.append(
+                            f"{where}:{node.lineno}: エージェントの起動口の外から呼んでいる"
+                        )
                     continue
                 first = node.args[0] if node.args else None
                 via_gh = (

@@ -11,7 +11,7 @@ from pr_support import commit_all
 from jigane.commands import main
 from jigane.git import process
 from jigane.groups.definitions import GroupId
-from jigane.llm_runs import codex, pricing
+from jigane.llm_runs import claude, codex, pricing
 from jigane.skills import adversarial
 from jigane.storage.agent_selection import Agent, save_agent
 from tests_posix.codex_cli_support import fake_chatgpt_login
@@ -47,19 +47,31 @@ def test_codex_sharded_reviews_use_static_verification(
     input_tokens = pricing.estimate_input_tokens(
         prompt_bytes + len(codex.REVIEW_BOUNDARY.encode())
     )
+    assert launch["noninteractive_model"] == model.name
+    assert launch["noninteractive_effort"] == model.effort
+    assert launch["noninteractive_input_usd"] == (
+        input_tokens * model.input_price / pricing.NANOS_PER_USD
+    )
+    assert "mcp_servers" not in estimate
+    assert main(["estimate", review, group]) == 0
+    estimate_text = capsys.readouterr().out
+    assert f"本文の入力概算 {launch['input_usd']:.6f} USD" in estimate_text
+    assert "使う MCP" not in estimate_text
     expected = estimate["expected"]
     assert expected["discovery_estimate_usd"] == (
-        model.estimate_nanos(input_tokens, 16_384) / codex.NANOS_PER_USD
+        model.estimate_nanos(input_tokens, 16_384) / pricing.NANOS_PER_USD
     )
     assert estimate["max_budget_usd_per_call"] is None
     assert estimate["planned_invocations"] == 1
     assert estimate["has_verifier"]
     assert estimate["noninteractive_run_available"]
 
-    assert main(["debug", "run", review, group, "--yes", "--max-usd", "100", "--json"]) == 2
+    limit = str(expected["discovery_estimate_usd"])
+    assert main(["debug", "run", review, group, "--yes", "--max-usd", limit, "--json"]) == 2
     stopped = json.loads(capsys.readouterr().out)
-    assert stopped["stopped"] == "confirmation_required"
-    assert stopped["estimated_usd"] is None
+    assert stopped["stopped"] == "estimate_exceeds_max_usd"
+    assert stopped["estimated_usd"] == expected["total_usd"]
+    assert not codex_trace.with_name("login-checked").exists()
     if group == "security":
         assert main(["run", review, group, "--mcps", "synthetic", "--json"]) == 2
         err = capsys.readouterr().err
@@ -124,7 +136,7 @@ def test_codex_discovery_uses_the_same_file_shards_as_claude(
         event = {"type": "turn.completed", "usage": {"output_tokens": tokens}}
         return CompletedProcess(args, 0, json.dumps(event), "")
 
-    monkeypatch.setattr(process, "run_codex_resolved", fake_codex)
+    monkeypatch.setattr(codex, "run_codex_resolved", fake_codex)
     assert main(["new", "range", "HEAD~1..HEAD", "--name", "wide"]) == 0
     capsys.readouterr()
 
@@ -188,7 +200,7 @@ def _assert_claude_shard_discovery_result(
         return CompletedProcess(args, 0, json.dumps(result), "")
 
     binary = write_fake_claude_wrapper(fixture_dir)
-    monkeypatch.setenv(process.CLAUDE_BINARY_ENVIRONMENT, str(binary))
+    monkeypatch.setenv(claude.CLAUDE_BINARY_ENVIRONMENT, str(binary))
     save_agent(Agent.CLAUDE)
     monkeypatch.setattr(process, "_run_resolved", fake_claude)
     _assert_shard_discovery_result(group, len(prompts), capsys, shard_result)

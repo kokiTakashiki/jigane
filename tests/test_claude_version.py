@@ -8,7 +8,6 @@ import pytest
 from test_claude import make_invocation
 
 from jigane.commands import failures
-from jigane.git import process
 from jigane.git.process import CommandError
 from jigane.llm_runs import claude
 
@@ -41,7 +40,7 @@ def directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         binary = tmp_path / name
         binary.write_text("", encoding="utf-8")
         binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
-    monkeypatch.setattr(process, "_checked_claude_binaries", set())
+    monkeypatch.setattr(claude, "_checked_claude_binaries", set())
     monkeypatch.delenv("JIGANE_CLAUDE_BINARY", raising=False)
     monkeypatch.setenv("PATH", str(tmp_path))
     return tmp_path

@@ -161,10 +161,12 @@ def test_non_terminal_is_not_reported_as_invalid_input(
     assert "端末から実行してください" in err
 
 
-def test_run_review_runs_without_consent(review_name: str) -> None:
+@pytest.mark.parametrize("effort", [None, Effort.HIGH])
+def test_run_review_runs_without_consent(review_name: str, effort: Effort | None) -> None:
     fake = MicroFake({1: []})
-    assert run_review(review_name, MICRO, invoke=fake) == EXIT_OK
+    assert run_review(review_name, MICRO, invoke=fake, effort=effort) == EXIT_OK
     assert fake.calls != []
+    assert all(call.effort is effort for call in fake.calls)
 
 
 class _StoppedError(Exception):
@@ -265,29 +267,12 @@ def test_consent_text_does_not_promise_a_ceiling(
 
 
 def test_consent_text_shows_the_resolved_effort(
-    review_name: str, capsys: pytest.CaptureFixture[str]
+    review_name: str, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    main(
-        ["run", review_name, "micro", "--effort", "high"],
-        invoke=MicroFake({1: []}),
-        is_terminal=lambda: True,
-        read_answer=_ask(["n"], []),
-    )
-    assert "effort: high" in capsys.readouterr().err
-
-
-def test_effort_option_takes_the_enum_values_and_argparse_rejects_others(
-    review_name: str, capsys: pytest.CaptureFixture[str]
-) -> None:
-    parser = build_parser()
-    for value in Effort:
-        assert (
-            parser.parse_args(["run", review_name, "micro", "--effort", value.value]).effort
-            is value
-        )
-    with pytest.raises(SystemExit):
-        parser.parse_args(["run", review_name, "micro", "--effort", "ultra"])
-    assert "invalid Effort value" in capsys.readouterr().err
+    group = GROUP_BY_ID[MICRO]
+    shape = dataclasses.replace(group.shape, effort=Effort.MEDIUM)
+    monkeypatch.setitem(GROUP_BY_ID, MICRO, dataclasses.replace(group, shape=shape))
+    assert "effort: medium" in _consent_err(review_name, "micro", capsys)
 
 
 def test_consent_text_shows_the_mcp_line() -> None:
@@ -675,5 +660,10 @@ def test_consent_shares_group_amount_and_discloses_each_agent_destination() -> N
     assert amount in claude_lines
     assert amount in codex_lines
     assert any("環境の認証" in line and "Anthropic" in line for line in claude_lines)
-    assert any("ChatGPT ログイン" in line and "chatgpt.com" in line for line in codex_lines)
+    codex_disclosure = (
+        "Codex CLI に保存された ChatGPT ログインで、OpenAI の ChatGPT（chatgpt.com）に、"
+        "jigane が組み立てたコード、文書、履歴、検証資料と、"
+        "許可した読み取りで取得した資料を送ります。"
+    )
+    assert codex_disclosure in codex_lines
     assert "Codex CLI に USD 上限を設定できません。" in codex_lines

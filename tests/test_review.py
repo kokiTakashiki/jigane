@@ -16,7 +16,7 @@ from jigane.commands.subcommands.refresh import refresh_review
 from jigane.flaky.catalog import Item
 from jigane.flaky.gates import update_gates
 from jigane.gates.entry import Gates
-from jigane.judgment_map.classification import Segment
+from jigane.judgment_map.classification import FilePair, Segment
 from jigane.judgment_map.declaration import NO_DECLARATION_WARNING
 from jigane.reviews import catalog as catalog_module
 from jigane.reviews import lifecycle as review_module
@@ -473,6 +473,7 @@ def test_refresh_feature_compares_gates(project: Path, monkeypatch: pytest.Monke
         renames: Mapping[str, str],
         base_root: Path | None = None,
         unreadable_segments: Sequence[Segment] = (),
+        diff_pairs: Sequence[FilePair] | None = None,
     ) -> Gates:
         gates = real(
             directory,
@@ -483,6 +484,7 @@ def test_refresh_feature_compares_gates(project: Path, monkeypatch: pytest.Monke
             base_root=base_root,
             renames=renames,
             unreadable_segments=unreadable_segments,
+            diff_pairs=diff_pairs,
         )
         return Gates(gates.violations, (*gates.warnings, EXTRA_WARNING))
 

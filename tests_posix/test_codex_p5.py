@@ -10,11 +10,13 @@ from pr_support import commit_all
 
 from jigane.commands import main
 from jigane.groups.policy_runs import PolicyRole
+from jigane.groups.viewpoints import INFORMATION_HIDING
 from jigane.llm_runs import codex
 from jigane.reviews.catalog import load_review
 from jigane.reviews.resolution import resolve_review
 from jigane.skills.assembly import AssemblyInput
-from jigane.skills.macro_principles_run import principle_launches
+from jigane.skills.policy_principle_shapes import Shape, information_hiding_shapes
+from jigane.skills.policy_principles import principle_prompt
 from tests_posix.codex_cli_support import FAKE_CODEX, fake_chatgpt_login
 
 RESPONSE = """\
@@ -47,7 +49,7 @@ def codex_trace(synthetic_diff: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.mark.parametrize(
-    ("name", "source", "evidence"),
+    ("name", "source", "shape", "evidence"),
     [
         (
             "store",
@@ -58,18 +60,14 @@ def codex_trace(synthetic_diff: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
                 "def _load():\n    with open(STATE) as stream:\n"
                 '        return json.load(stream)["expected"]\n'
             ),
-            (
-                "state.json (JSON)",
-                "書 #1:5 sample: written",
-                "読 #1:9 _load: expected",
-                "鍵 書 written",
-                "鍵 読 expected",
-            ),
+            Shape.STORES,
+            "| state.json | sample: written | _load: expected | written | expected | JSON |",
         ),
         (
             "signature",
             "class _Internal:\n    pass\n\n\ndef sample() -> list[_Internal]:\n    return []\n",
-            ("#1:5 sample() list[_Internal]", "型 #1:1 sample._Internal"),
+            Shape.PRIVATE_TYPE,
+            "~sample() list[_Internal]",
         ),
         (
             "unrelated",
@@ -78,7 +76,8 @@ def codex_trace(synthetic_diff: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
                 "def _helper() -> _Internal:\n    return _Internal()\n\n"
                 "def sample() -> int:\n    return 3\n"
             ),
-            (),
+            None,
+            "",
         ),
     ],
     ids=["store", "signature", "unrelated"],
@@ -88,7 +87,8 @@ def test_neither_agent_plans_p5_when_p5_shapes_are_present(
     capsys: pytest.CaptureFixture[str],
     name: str,
     source: str,
-    evidence: tuple[str, ...],
+    shape: Shape | None,
+    evidence: str,
 ) -> None:
     repo = codex_trace.parent / "repo"
     (repo / "sample.py").write_text(source, encoding="utf-8")
@@ -96,11 +96,10 @@ def test_neither_agent_plans_p5_when_p5_shapes_are_present(
     assert main(["new", "range", "HEAD~1..HEAD", "--name", name]) == 0
     args = [f"octo/synthetic@{name}", "macro", "--json"]
     review = load_review(resolve_review(args[0]))
-    compact = principle_launches(AssemblyInput.load(review), compact=True)
-    p5 = [launch.prompt for launch in compact if launch.viewpoint == "P5"]
-    assert len(p5) == int(bool(evidence))
+    assembly = AssemblyInput.load(review)
+    assert information_hiding_shapes(assembly) == (set() if shape is None else {shape})
     if evidence:
-        assert all(fragment in p5[0] for fragment in evidence)
+        assert evidence in principle_prompt(assembly, INFORMATION_HIDING)
 
     plans = {}
     for agent in ("claude", "codex"):

@@ -5,6 +5,8 @@ import pytest
 from gates_support import write_gates_file
 from pr_support import commit_all, git
 
+from jigane.commands import main
+from jigane.commands.exit_codes import EXIT_PROCESSING_FAILURE
 from jigane.commands.views.review import gate_lines
 from jigane.flaky.catalog import load_catalog
 from jigane.flaky.gates import GATES_FILE, load_gates, update_gates
@@ -38,7 +40,7 @@ def _gates(root: Path) -> tuple[Review, Gates]:
     return review, review.gates
 
 
-def test_new_saves_unreadable_warnings_in_format_4(tmp_path: Path) -> None:
+def test_new_saves_unreadable_warnings_in_format_5(tmp_path: Path) -> None:
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "A.swift").write_text("let a = 1\n" + BROKEN, encoding="utf-8")
     review, gates = _gates(tmp_path)
@@ -55,7 +57,7 @@ def test_new_saves_unreadable_warnings_in_format_4(tmp_path: Path) -> None:
     assert entry.severity is GateSeverity.UNREADABLE
     assert entry.detail == UnreadableDetail(ConstructKind.SYNTAX_ERROR, TreeSide.AFTER)
     saved = json.loads((review.id.directory() / GATES_FILE).read_text(encoding="utf-8"))
-    assert saved["format"] == GATES_FORMAT == 4
+    assert saved["format"] == GATES_FORMAT == 5
     assert saved["warnings"][0]["source"] == "unreadable"
     assert saved["warnings"][0]["side"] == "after"
     assert saved["warnings"][0]["kind"] == "syntax_error"
@@ -68,35 +70,35 @@ def test_new_saves_unreadable_warnings_in_format_4(tmp_path: Path) -> None:
     assert "（変更前）" not in lines[1]
 
 
-def test_no_unreadable_construct_leaves_warnings_empty_but_format_is_3(tmp_path: Path) -> None:
+def test_new_saves_format_5_even_with_no_warnings(tmp_path: Path) -> None:
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
     review, gates = _gates(tmp_path)
     assert gates.warnings == ()
     saved = json.loads((review.id.directory() / GATES_FILE).read_text(encoding="utf-8"))
-    assert saved["format"] == 4
+    assert saved["format"] == 5
     assert gate_lines(review) == ["ゲート違反 0 件、警告 0 件"]
 
 
-def test_update_gates_writes_format_4_with_or_without_warnings(tmp_path: Path) -> None:
+def test_update_gates_writes_format_5_from_4_even_with_no_warnings(tmp_path: Path) -> None:
     out = tmp_path / "out"
     out.mkdir()
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
-    write_gates_file(out, {"violations": [], "warnings": []})
+    write_gates_file(out, {"format": 4, "violations": [], "warnings": []})
     gates = update_gates(
         out, tmp_path, ["a.py"], [], load_catalog(), renames={}, unreadable_segments=()
     )
     assert gates.warnings == ()
-    assert json.loads((out / GATES_FILE).read_text(encoding="utf-8"))["format"] == 4
+    assert json.loads((out / GATES_FILE).read_text(encoding="utf-8"))["format"] == 5
 
 
-def test_format_5_gates_stop_as_newer_with_file_name_and_versions(tmp_path: Path) -> None:
-    write_gates_file(tmp_path, {"format": 5, "violations": [], "warnings": []})
+def test_format_6_gates_stop_as_newer_with_file_name_and_versions(tmp_path: Path) -> None:
+    write_gates_file(tmp_path, {"format": 6, "violations": [], "warnings": []})
     with pytest.raises(ReviewError) as caught:
         load_gates(tmp_path)
     message = str(caught.value)
     assert message.startswith("gates.json は、この jigane より新しいバージョンの jigane が作った")
-    assert "JSON の構造のバージョンは 5 で、この jigane が読み込めるのは 4 までです" in message
+    assert "JSON の構造のバージョンは 6 で、この jigane が読み込めるのは 5 までです" in message
     assert "`uv tool upgrade jigane`" in message
     assert "`pipx upgrade jigane`" in message
     assert "形の版" not in message
@@ -134,7 +136,9 @@ def test_refresh_keeps_numbers_and_never_reuses_a_fixed_one(tmp_path: Path) -> N
     assert [e.number for e in again.gates.warnings] == ["W2"]
 
 
-def test_base_side_entry_is_marked_in_show_and_json(tmp_path: Path) -> None:
+def test_base_side_entry_is_marked_in_show_and_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     root = tmp_path / "work"
     root.mkdir()
     git(root, "init", "-b", "main")
@@ -143,6 +147,9 @@ def test_base_side_entry_is_marked_in_show_and_json(tmp_path: Path) -> None:
     commit_all(root, "base")
     git(root, "checkout", "-b", "feature")
     (root / "A.swift").write_text("let ok = 1\n" + BROKEN, encoding="utf-8")
+    (root / "pattern.py").write_text(
+        'import re\nPATTERN = re.compile(r"(a+)+$")\n', encoding="utf-8"
+    )
     commit_all(root, "head")
     registry.set_states(None)
     review = create_range_review(root, "main..feature", "mine")
@@ -152,14 +159,27 @@ def test_base_side_entry_is_marked_in_show_and_json(tmp_path: Path) -> None:
     )
     assert sides == ["after", "before"]
     lines = gate_lines(review)
-    assert lines[0] == "ゲート違反 0 件、警告 2 件"
+    assert lines[0] == "ゲート違反 1 件、警告 2 件"
     assert sum("（変更前）" in line for line in lines) == 1
+    saved = review.id.directory() / GATES_FILE
+    new_format = json.loads(saved.read_text(encoding="utf-8"))
+    write_gates_file(saved.parent, {**new_format, "format": 4})
+    original = saved.read_bytes()
+    assert main(["show", str(review.id), "--json"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["gates"] == new_format
+    assert [item["number"] for item in shown["gates"]["violations"]] == ["G1"]
+    assert [item["number"] for item in shown["gates"]["warnings"]] == ["W1", "W2"]
+    assert saved.read_bytes() == original
+
     refreshed = refresh_range(review).review
     assert refreshed.gates is not None
-    assert [e.number for e in refreshed.gates.warnings] == [
-        e.number for e in review.gates.warnings
-    ]
+    assert json.loads(saved.read_text(encoding="utf-8")) == new_format
     assert {w["side"] for w in review.to_dict()["gates"]["warnings"]} == {"before", "after"}
+
+    write_gates_file(saved.parent, {**new_format, "format": GATES_FORMAT + 1})
+    assert main(["show", str(review.id), "--json"]) == EXIT_PROCESSING_FAILURE
+    assert "jigane を新しいバージョンに更新してください" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("side", list(TreeSide))

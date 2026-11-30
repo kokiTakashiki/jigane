@@ -4,7 +4,6 @@ import argparse
 import json
 from collections import Counter
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, assert_never
 
 from jigane.commands import failures
@@ -17,10 +16,10 @@ from jigane.commands.output import print_lines
 from jigane.commands.run_guide import run_guide
 from jigane.commands.unparsed_files import print_unparsed_notice
 from jigane.findings.records import HistoryWarning
-from jigane.groups.definitions import Effort, GroupId
-from jigane.llm_runs import claude, codex, pricing
-from jigane.llm_runs.codex_mcp import REFERENCE_NOTICE
-from jigane.llm_runs.defaults import RunDefaults, resolve_run_defaults
+from jigane.groups.definitions import GroupId
+from jigane.llm_runs import claude, pricing
+from jigane.llm_runs.adapter import Disclosure, PricedLaunch, adapter_for
+from jigane.llm_runs.defaults import RunDefaults, discovery_budget, resolve_run_defaults
 from jigane.reviews.catalog import load_review
 from jigane.reviews.lifecycle import Review
 from jigane.reviews.resolution import resolve_review
@@ -35,12 +34,12 @@ from jigane.skills.estimate_result import (
 from jigane.skills.estimator import estimate_of
 from jigane.skills.group_expectation import (
     GroupExpectation,
+    MeteredLaunches,
     VerifierMultiplierSource,
-    codex_login_expectation,
-    read_expectation,
+    plan_estimate,
 )
-from jigane.skills.launch_prompts import LaunchInput, LaunchPrompt, launch_prompts
-from jigane.skills.mcp import ALL_TOOLS_NOTICE, NO_MCP, McpSelection
+from jigane.skills.launch_prompts import LaunchInput, LaunchPrompt
+from jigane.skills.mcp import NO_MCP, McpSelection
 from jigane.skills.output_estimate import skipped_rows_message
 from jigane.skills.review_docs import read_docs_for_review
 from jigane.storage.agent_selection import Agent
@@ -64,13 +63,6 @@ def register(subparsers: "argparse._SubParsersAction[argparse.ArgumentParser]") 
     )
     estimate.add_argument("review")
     add_group_argument(estimate)
-    estimate.add_argument(
-        "--effort",
-        type=Effort,
-        choices=list(Effort),
-        default=None,
-        help="effort です。省略すると群の既定を使います。見積もりに解決した effort を出します",
-    )
     add_max_budget_argument(estimate)
     add_mcps_argument(estimate)
     estimate.add_argument("--json", action="store_true")
@@ -175,6 +167,10 @@ class EstimateReport:
 
     estimate: Estimate
     warnings: tuple[HistoryWarning, ...]
+    agent: Agent
+    disclosure: Disclosure
+    mcp_names: tuple[str, ...]
+    assigned_principles: frozenset[str] | None = None
 
 
 def estimate_record(
@@ -195,7 +191,9 @@ def estimate_record(
         "model": basis.model,
         "effort": defaults.effort,
         "max_budget_usd_per_call": basis.max_budget_usd,
-        "run_guide": run_guide(review, group).to_json(),
+        "run_guide": run_guide(
+            review, group, assigned_principles=report.assigned_principles
+        ).to_json(),
         "history_warnings": [warning.to_json() for warning in report.warnings],
         **_with_group_expectation(report.estimate.input_cost_record(basis), expectation),
     }
@@ -242,7 +240,6 @@ def print_estimate(
     as_json: bool,
     expectation: GroupExpectation,
     defaults: RunDefaults,
-    mcp_names: tuple[str, ...],
 ) -> None:
     warnings = report.warnings
     estimate = report.estimate
@@ -265,7 +262,7 @@ def print_estimate(
             *notice_lines(estimate),
             *input_cost_lines(estimate, basis),
             *group_expectation_lines(expectation),
-            *mcp_lines(mcp_names, ALL_TOOLS_NOTICE),
+            *mcp_lines(report.mcp_names, report.disclosure.mcp_notice),
             *skipped_rows_lines(estimate),
             *past_run_lines(estimate.past_run, model),
             f"モデルの既定値: {model}",
@@ -279,26 +276,32 @@ def print_estimate(
     )
 
 
-def print_codex_estimate(
+def print_metered_estimate(
     report: EstimateReport,
     review: Review,
     group: GroupId,
-    prompts: tuple[LaunchPrompt, ...],
+    metered: MeteredLaunches,
+    budget: claude.RunBudget,
     *,
     as_json: bool,
-    mcp_names: tuple[str, ...],
 ) -> None:
-    uses_mcp = bool(mcp_names)
-    boundary_size = len(codex.review_boundary(uses_mcp=uses_mcp).encode("utf-8"))
-    sizes = [launch.size for launch in prompts]
+    disclosure = report.disclosure
+    mcp_names = report.mcp_names
+    usage = disclosure.usage
+    if usage is None:
+        raise ValueError("見積もりに表示する使用量換算の案内がありません")
+    sizes = [price.prompt_bytes for _, price in metered.launches]
     sizes_text = ", ".join(map(str, sizes)) or "なし"
-    launches = [
-        codex_launch_estimate(launch, size, boundary_size, uses_mcp=uses_mcp)
-        for launch, size in zip(prompts, sizes, strict=True)
-    ]
-    default = prompts[0].codex_model() if prompts else codex.discovery_model(group)
-    expectation = codex_login_expectation(
-        prompts, has_verifier=report.estimate.has_verifier, mcp_count=len(mcp_names)
+    launches = [metered_launch_record(launch, price) for launch, price in metered.launches]
+    default = (
+        metered.launches[0][1].model if metered.launches else metered.pricing.default_model(group)
+    )
+    expectation = metered.expectation
+    cap = budget.max_budget_usd if budget.explicit_limit else None
+    stop_warning = (
+        "入力と出力の見込みが 1 回の起動前検査の上限に達する起動は見送ります。"
+        if metered.has_stopped_launch(budget, report.estimate.policy_shape())
+        else None
     )
     if as_json:
         record = report.estimate.to_record()
@@ -311,15 +314,16 @@ def print_codex_estimate(
                 {
                     "group": group.value,
                     **record,
-                    "agent": Agent.CODEX,
-                    "cli_auth": "chatgpt_login",
+                    "agent": report.agent,
+                    "cli_auth": usage.cli_auth,
                     "model": default.name,
                     "effort": default.effort,
-                    "max_budget_usd_per_call": None,
+                    "max_budget_usd_per_call": cap,
+                    **({} if stop_warning is None else {"budget_stop_warning": stop_warning}),
                     "run_guide": run_guide(
                         review,
                         group,
-                        include_policy_only=isinstance(report.estimate, DiagramPolicyEstimate),
+                        assigned_principles=report.assigned_principles,
                     ).to_json(),
                     "history_warnings": [warning.to_json() for warning in report.warnings],
                     "input_cost_usd": None,
@@ -328,14 +332,10 @@ def print_codex_estimate(
                     "has_verifier": report.estimate.has_verifier,
                     "prompt_bytes": sizes,
                     "launches": launches,
-                    "noninteractive_run_available": not uses_mcp and expectation is not None,
-                    "noninteractive_requires": None if mcp_names else "codex login",
-                    "noninteractive_model": None if mcp_names else default.name,
-                    **(
-                        {"mcp_servers": mcp_names, "noninteractive_unavailable_reason": "mcp"}
-                        if mcp_names
-                        else {}
-                    ),
+                    "noninteractive_run_available": expectation is not None,
+                    "noninteractive_requires": usage.login_command,
+                    "noninteractive_model": default.name,
+                    **({"mcp_servers": mcp_names} if mcp_names else {}),
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -352,7 +352,7 @@ def print_codex_estimate(
                 else []
             ),
             *past_run_lines(report.estimate.past_run, default.name),
-            "Codex CLI は保存された ChatGPT ログインを使います。",
+            usage.auth_notice,
             *(
                 f"{row['principle'] or row['role']}: {row['model']}"
                 f"（effort {row['effort'] or '既定'}、本文の入力概算 {row['input_usd']:.6f} USD）"
@@ -375,35 +375,32 @@ def print_codex_estimate(
                 if expectation is not None
                 else []
             ),
-            *mcp_lines(mcp_names, REFERENCE_NOTICE),
-            *([f"{codex.NO_DEBUG_MCP}。"] if mcp_names else []),
-            f"{codex.NO_SPENDING_LIMIT}。",
+            *mcp_lines(mcp_names, disclosure.mcp_notice),
+            *([] if cap is None else [f"1 回の起動前検査の上限は {cap:g} USD です。"]),
+            *([] if stop_warning is None else [stop_warning]),
+            f"{usage.spending_limit_notice}。",
+            *(
+                [f"注記: {report.estimate.note}"]
+                if isinstance(report.estimate, ImplementationEstimate)
+                else []
+            ),
             *(f"警告: {warning.text()}" for warning in report.warnings),
         ]
     )
 
 
-def codex_launch_estimate(
-    launch: LaunchPrompt, size: int, boundary_size: int, *, uses_mcp: bool = False
-) -> dict[str, Any]:
-    model = launch.codex_model()
-    tokens = pricing.estimate_input_tokens(size)
+def metered_launch_record(launch: LaunchPrompt, price: PricedLaunch) -> dict[str, Any]:
+    model = price.model
     return {
         "role": launch.role,
         "principle": launch.principle,
         "model": model.name,
         "effort": model.effort,
-        "input_tokens": tokens,
-        "input_usd": tokens * model.input_price / codex.NANOS_PER_USD,
-        "noninteractive_model": None if uses_mcp else model.name,
-        "noninteractive_effort": None if uses_mcp else model.effort,
-        "noninteractive_input_usd": (
-            None
-            if uses_mcp
-            else pricing.estimate_input_tokens(size + boundary_size)
-            * model.input_price
-            / codex.NANOS_PER_USD
-        ),
+        "input_tokens": price.input_tokens,
+        "input_usd": price.input_usd,
+        "noninteractive_model": model.name,
+        "noninteractive_effort": model.effort,
+        "noninteractive_input_usd": price.input_with_boundary_usd,
     }
 
 
@@ -412,7 +409,6 @@ def estimate_and_print(
     group: GroupId,
     *,
     as_json: bool,
-    effort: Effort | None = None,
     max_budget_usd: float | None = None,
     mcp: McpSelection = NO_MCP,
     agent: Agent | None = None,
@@ -422,21 +418,32 @@ def estimate_and_print(
     # 資料の組み立てはロガーに警告を流さない。警告を描く縁はここなので、両方の履歴の分を渡す
     warnings = (*assembly.source.own.warnings, *assembly.source.related_warnings)
     # シャードの数は実行と同じ上限の組から決まる（実行の入口と同じ resolve_run_defaults）
-    budget = resolve_run_defaults(group, None, effort, max_budget_usd=max_budget_usd).budget
-    if agent is Agent.CODEX:
-        budget = codex.review_budget(budget)
-    launch_input = LaunchInput(assembly, group, mcp, budget)
+    budget = resolve_run_defaults(group, None, max_budget_usd=max_budget_usd).budget
+    selected = Agent.CLAUDE if agent is None else agent
+    adapter = adapter_for(selected)
+    budget = adapter.review_budget(budget)
+    assigned_principles = adapter.principle_numbers()
+    basis = discovery_budget(group, budget, has_spending_limit=adapter.has_spending_limit)
+    launch_input = LaunchInput(assembly, group, mcp, basis, assigned_principles)
     estimate = estimate_of(launch_input)
-    report = EstimateReport(estimate, warnings)
+    report = EstimateReport(
+        estimate,
+        warnings,
+        selected,
+        adapter.disclosure(group, (), None),
+        mcp.names,
+        assigned_principles if isinstance(estimate, DiagramPolicyEstimate) else None,
+    )
     print_unparsed_notice(review)
-    if agent is Agent.CODEX:
-        print_codex_estimate(
+    planned = plan_estimate(launch_input, estimate, budget, adapter, agent=selected)
+    if isinstance(planned, MeteredLaunches):
+        print_metered_estimate(
             report,
             review,
             group,
-            launch_prompts(launch_input),
+            planned,
+            budget,
             as_json=as_json,
-            mcp_names=mcp.names,
         )
         return
     print_estimate(
@@ -444,31 +451,20 @@ def estimate_and_print(
         review,
         group,
         as_json=as_json,
-        expectation=read_expectation(
-            estimate, budget, Path(review.repository_root), group, mcp_count=len(mcp.servers)
-        ),
-        mcp_names=mcp.names,
+        expectation=planned,
         defaults=resolve_run_defaults(
-            group, estimate.policy_shape(), effort, max_budget_usd=max_budget_usd
+            group, estimate.policy_shape(), max_budget_usd=max_budget_usd
         ),
     )
 
 
 def run(args: argparse.Namespace, context: Context) -> int:
     del context  # 見積もりは LLM を呼ばない
-    if args.agent == Agent.CODEX:
-        codex.check_options(
-            effort=args.effort,
-            max_budget_usd=args.max_budget_usd_per_call,
-        )
-    mcp = load_mcp_selection(
-        args.mcps, args.group, args.mcp_guide, codex_cli=args.agent == Agent.CODEX
-    )
+    mcp = load_mcp_selection(args.mcps, args.group, args.mcp_guide, agent=args.agent)
     estimate_and_print(
         args.review,
         args.group,
         as_json=args.json,
-        effort=args.effort,
         max_budget_usd=args.max_budget_usd_per_call,
         mcp=mcp,
         agent=args.agent,

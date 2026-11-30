@@ -1,4 +1,4 @@
-"""A1 の保存済み選択と起動関数の注入を、CLI の実行入口で検査する。"""
+"""A1 の CLI 引数、保存済み選択、起動関数の注入を検査する。"""
 
 import json
 from pathlib import Path
@@ -7,6 +7,7 @@ from unittest.mock import Mock
 import pytest
 from fakes import RECORD
 
+from jigane import commands
 from jigane.commands import main
 from jigane.commands.exit_codes import EXIT_PROCESSING_FAILURE
 from jigane.commands.subcommands import run
@@ -15,6 +16,43 @@ from jigane.llm_runs.invocation import InvocationResult
 from jigane.reviews.lifecycle import Review, create_feature_review
 from jigane.storage.agent_selection import AGENT_FILE, Agent, save_agent
 from jigane.storage.store import data_home
+
+REVIEW_COMMANDS = [("run",), ("estimate",), ("debug", "run")]
+
+
+@pytest.mark.parametrize("agent", list(Agent))
+@pytest.mark.parametrize("command", REVIEW_COMMANDS, ids=["run", "estimate", "debug-run"])
+def test_review_help_omits_model_and_effort(
+    agent: Agent, command: tuple[str, ...], capsys: pytest.CaptureFixture[str]
+) -> None:
+    save_agent(agent)
+    with pytest.raises(SystemExit) as exited:
+        main([*command, "--help"])
+    assert exited.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "--model" not in help_text
+    assert "--effort" not in help_text
+
+
+@pytest.mark.parametrize("agent", list(Agent))
+@pytest.mark.parametrize("command", REVIEW_COMMANDS, ids=["run", "estimate", "debug-run"])
+@pytest.mark.parametrize(("flag", "value"), [("--model", "test-model"), ("--effort", "high")])
+def test_review_parser_rejects_model_and_effort(
+    agent: Agent,
+    command: tuple[str, ...],
+    flag: str,
+    value: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    save_agent(agent)
+    prepare = Mock(side_effect=AssertionError("unexpected command preparation"))
+    monkeypatch.setattr(commands, "_prepare_command", prepare)
+    limits = ["--yes", "--max-usd", "0.99"] if command == ("debug", "run") else []
+    with pytest.raises(SystemExit) as exited:
+        main([*command, "entry", "micro", *limits, flag, value])
+    assert exited.value.code == 2
+    assert f"unrecognized arguments: {flag} {value}" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("agent", list(Agent))
@@ -52,7 +90,7 @@ def test_saved_agent_uses_selected_launch(
     monkeypatch.setattr(claude, "run", claude_launch)
     monkeypatch.setattr(codex, "run", codex_launch)
     monkeypatch.setattr(codex, "check_chatgpt_login", Mock())
-    monkeypatch.setattr(run, "codex_supported", lambda: True)
+    monkeypatch.setattr(codex, "platform_supported", lambda: True)
 
     options = {"invoke": injected} if override else {}
     status = main(
@@ -104,7 +142,7 @@ def test_native_windows_unc_workspace_stops_before_launch(
     monkeypatch.setattr(run, "resolve_review", Mock())
     monkeypatch.setattr(run, "load_review", Mock(return_value=review))
     monkeypatch.setattr(run, "is_windows", lambda: True)
-    monkeypatch.setattr(run, "codex_supported", lambda: False)
+    monkeypatch.setattr(codex, "platform_supported", lambda: False)
     path = Mock()
     path.return_value.resolve.return_value = resolved_workspace
     monkeypatch.setattr(run, "Path", path)

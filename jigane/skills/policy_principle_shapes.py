@@ -144,7 +144,7 @@ def private_type_members(result: TypeDeltas) -> tuple[tuple[Member, tuple[str, .
 
 
 def information_hiding_shapes(assembly: AssemblyInput) -> frozenset[Shape]:
-    """Codex の方針で P5 を問える図の形。"""
+    """保存物や公開の型注記に根拠があっても P5 を起動しないことを回帰試験で確かめる。"""
     found = {
         Shape.STORES
         for figure in REGISTRY

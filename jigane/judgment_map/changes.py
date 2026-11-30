@@ -26,7 +26,7 @@ def _read_lines(root: Path, path: str | None) -> list[str] | None:
     if path is None:
         return []
     data = read_tree_bytes(root, path, max_bytes=MAX_REVIEW_FILE_BYTES)
-    if data is None:
+    if data is None or b"\0" in data:
         # 木の外へ出るリンクなどは、中身を読まずバイナリと同じく省く
         return None
     try:

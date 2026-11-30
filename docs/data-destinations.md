@@ -4,7 +4,7 @@
 
 jigane が外へ送る相手の一覧です。ここに無い相手へ、jigane が自分で接続することはありません。
 
-Codex を選んだときの送信先と認証方法は [Codex のレビュー](#codex-のレビュー) に記載しています。Claude Code を選んだ場合、レビューの対象の差分、PR の本文とレビューボットのコメント、周辺のファイルは、利用者が導入した Claude Code を通じて Anthropic に送られます。学習への利用と保持の期間は、利用者自身の Anthropic のアカウントの設定と契約に従います。詳しくは <https://code.claude.com/docs/en/data-usage> を読んでください。機密のリポジトリでは、契約と設定を確かめてから使ってください。
+`jigane run` と `jigane debug run` は、保存したエージェントの CLI を起動して、差分、PR の本文とレビューボットのコメント、図や表、周辺のファイルなどを送ります。`estimate` と `debug prompt` は手元で資料を組み立てます。認証と送信先はエージェントによって異なります。
 
 ## 送り先
 
@@ -13,9 +13,9 @@ Codex を選んだときの送信先と認証方法は [Codex のレビュー](#
 | `github.com` | gh と git の取得の要求（ref と commit の SHA）と、gh と git の認証。文法の配布物の取得の要求 | `jigane new pr`、`jigane refresh`（gh と git）。`jigane languages fetch`（文法） | gh、git、tree-sitter-language-pack |
 | `api.github.com` | リポジトリと PR の番号、gh の認証 | `jigane new pr`、`jigane refresh` | gh |
 | `release-assets.githubusercontent.com` | 文法の配布物の取得の要求 | `jigane languages fetch` | tree-sitter-language-pack |
-| （claude を通して） | プロンプト（差分、PR の題と本文、ボットのコメント、図と表、前の回の指摘）、claude が読んだファイルの中身、モデルの出力。宛先は claude が決める。このほか claude 自身が、環境の節（作業ディレクトリのパス、OS の名前と版）と、ログイン中のアカウントのメールアドレスを要求に付け足します。環境の節とメールアドレスは jigane の指定では止まらず、切る手段は確かめた範囲で見つかりませんでした。claude 2.1.308 にログインした環境で、起動の環境を `HOME`、`PATH`、`USER`、`LOGNAME`、`TMPDIR` だけに絞っても入ること、`ANTHROPIC_API_KEY` で認証しても入ることを確かめました。作業ディレクトリが Git のリポジトリのときに付くリポジトリの状態の節（Git の利用者名、枝、状態、直近のコミットの件名）は、jigane が `--settings` に `includeGitInstructions: false` を渡して切っています。claude 2.1.308 で要求から消えることを確かめました | `jigane run` の各起動 | 起動する外部コマンド claude |
-| `chatgpt.com`（Codex CLI の ChatGPT ログイン） | 組み立て済みのレビュー資料、検証資料、出力スキーマ | ログインを確認でき、`jigane run` に端末で同意したとき、または `jigane debug run <レビュー> <群> --yes --max-usd <額>` で同意し、群の見込みが指定額以内のとき | 認証はログイン済みの Codex CLI が扱う |
-| （利用者が選ぶ MCP サーバ） | 選んだ CLI からの資料の参照要求。Claude Code はサーバの道具への問いも送れます。取得した資料は選んだエージェントのモデルに渡ります | セキュリティの群で `--mcps <名前>` を指定したとき | 利用者が選択したエージェントに登録したサーバ |
+| （Claude Code が決める。通常は Anthropic） | レビュー資料、検証資料、出力スキーマ、Claude Code が読み取った資料 | `run` の端末同意後、または `debug run` の `--yes` による同意と上限照合後の各起動 | `claude -p` |
+| `chatgpt.com` | レビュー資料、検証資料、出力スキーマ、許可した読み取りで得た資料 | `run` の端末同意後、または `debug run` の `--yes` による同意と上限照合後に、保存済みの ChatGPT ログインを確認できたとき | `codex exec` |
+| （利用者が選ぶ MCP サーバ） | 資料の参照要求とサーバの道具への問い。取得した資料はレビュー資料と同じ送信先へ送ります | セキュリティの群で `--mcps <名前>` を指定した発見役の起動 | 選んだ CLI に登録したサーバ |
 
 ホストの列が括弧で始まる行は、ホスト名を持ちません。送り先が jigane の外（claude の設定や利用者の MCP の設定）で決まるためです。
 
@@ -23,25 +23,27 @@ gh と git が `github.com` へ送るのは取得の要求と認証で、レビ�
 
 文法の取得は `jigane languages fetch` のときだけです。レビューの実行のときには取得しません。
 
+## Claude Code のレビュー
+
+jigane は `claude -p` の標準入力にレビュー資料を渡します。認証とモデル API の接続先は Claude Code が扱います。Claude Code に保存したログインや、jigane を起動する環境に設定した `ANTHROPIC_API_KEY`、`CLAUDE_CODE_OAUTH_TOKEN` を利用できます。`ANTHROPIC_BASE_URL` は Claude Code に渡り、モデル API の接続先の設定に使われます。学習への利用とデータの保持期間は、接続先のサービスと契約・設定に従います。[Claude Code の認証](https://code.claude.com/docs/en/authentication)・[Claude Code のデータの扱い](https://code.claude.com/docs/en/data-usage)
+
+Claude Code 2.1.308 では、作業ディレクトリのパスと OS を含む環境の節と、ログイン中のアカウントのメールアドレスが要求に加わることを確認しました。API キーで認証する場合もこの情報が加わります。観測条件と、jigane が渡す資料の一覧はセキュリティの方針に記載しています。[レビューの入力と Claude Code](../SECURITY.md#レビューの入力と-claude-code)
+
 ## Codex のレビュー
 
-macOS と Linux では Codex CLI に `codex login` でログインし、`jigane select-agent codex` で選択してから `jigane run <レビュー> <群> --json` を端末で実行します。各起動には jigane が組み立てたコード、図や表、文書、レビュー履歴、検証資料などを送ります。`micro` と `security` は必要に応じて発見役の後に検証役を起動します。`security` は提示された資料で根拠と緩和策を確認する静的レビューです。
+macOS と Linux では、`codex login` で ChatGPT にログインし、`jigane select-agent codex` で選択します。jigane はモデルへの送信前に `codex login status` で保存済みの ChatGPT ログインを確認します。`codex exec` には、接続先として ChatGPT の Codex バックエンド（`https://chatgpt.com/backend-api/codex`）、通信形式として `responses` を設定します。親環境の `OPENAI_API_KEY`、`OPENAI_BASE_URL`、プロキシ変数は Codex CLI に引き継ぎません。[Codex の認証](https://learn.chatgpt.com/docs/auth)
 
-設計書レビューの方針、実装、セキュリティは、いずれも Claude Code 版と同じ、設計書の全文を含むレビュー資料を使います。PR と範囲のレビューでは Codex 向けに資料を組み立てます。方針は図と該当する設計原則を別々に起動し、それぞれに必要な図表と根拠を抜き出します。実装とセキュリティは差分を必要に応じてハンク単位まで分け、関連する契約を添えます。
-
-通常の `jigane run` と非対話の `jigane debug run` は、どちらも Codex CLI に保存した ChatGPT ログインで `chatgpt.com` に資料を送ります。ログインを確認できなければ送信前に止まります。通常の `run` は、送信先と送る資料を端末に示し、同意を得てから起動します。標準入力と標準出力の両方が端末であることが必要です。解析しない言語や読めない記述の案内が出る場合は、続行の同意も必要です。Codex 自体の認証や付随の通信については [Codex の認証](https://learn.chatgpt.com/docs/auth) を参照してください。
-
-Codex を一時ディレクトリで起動します。レビューの指示で参照範囲を jigane が添えた資料と、利用者が選んだ MCP の資料に限ります。読み取り専用サンドボックスを選び、シェル、画像読み取り、サブエージェント、プラグイン、Web 検索を無効にします。利用者の設定ファイルと追加ルールを読み込まず、セッションを永続化しない設定で起動します。jigane はレビューの結果と実行の記録を通常のデータの置き場に保存します。
+Codex を一時ディレクトリで起動します。追加のファイル読み取りを許す役には、jigane が内部の読み取り専用 MCP を用意し、対象の作業木に範囲を絞って資料を渡します。この読み取り経路は、利用者が `--mcps` で選ぶ参照サーバとは別に設定します。読み取り専用サンドボックスを選び、シェル、画像読み取り、サブエージェント、プラグイン、Web 検索を無効にします。利用者の設定ファイルと追加ルールを読み込まず、セッションを永続化しない設定で起動します。jigane はレビューの結果と実行の記録を通常のデータの置き場に保存します。
 
 Codex のホームに `.env`、`AGENTS.md`、`AGENTS.override.md` のいずれかがある場合は、資料を送る前に停止します。Codex CLI がその環境設定や追加指示をレビューに持ち込むのを防ぐためです。既存の設定を使い分ける場合は、専用の `CODEX_HOME` を指定して `codex login` し、同じ環境で `jigane run` または `jigane debug run` を実行できます。
 
-図、設計書、実装、セキュリティには `gpt-6-luna` を推論設定 `low` で使います。原則担当は P1 と P2 が `gpt-6-luna`、P3 と P5 が `gpt-6.1-terra`、P4 が `gpt-6.2-sol` で、推論設定は `high`、出力は指摘のみです。
+モデルと推論設定は起動の役で決まります。[モデルと effort](commands.md#モデルと-effort)
 
-端末のセキュリティの群で MCP を指定すると、Codex CLI は選んだローカルのサーバの資料一覧、テンプレート、本文取得を使い、取得した資料を同じ送信先に送ります。[MCP の設定](security-mcp.md#codex-cli-に実行ファイルを渡す)
+セキュリティの群で MCP を指定すると、Codex CLI は発見役で選んだローカルの stdio サーバを必須として起動します。選んだサーバの道具は個別の承認なしで使われ、取得した資料は同じ ChatGPT バックエンドへ送られます。[MCP の設定](security-mcp.md#codex-cli-に実行ファイルを渡す)
 
-非対話実行は `--yes` と `--max-usd`（0 より大きく 1 USD 以下）を必要とし、MCP の指定を拒否します。1 群の USD 換算見込みを起動前に指定額と照合し、見積もれない場合や見込みが指定額を超える場合は資料を送りません。実際の換算額は指定額を超えることがあります。[jigane debug](commands.md#jigane-debug)
+端末での同意と、非対話実行の `--yes --max-usd <額>` の条件はコマンドの説明を参照してください。[jigane run](commands.md#jigane-run)・[jigane debug](commands.md#jigane-debug)
 
-報告された使用量はモデル別の標準単価で換算し、`cost_source: usage_priced` で記録します。原則担当のキャッシュ書込は、標準の 12 時間保持の単価で換算します。Codex CLI のイベントに応答モデルがある場合は照合し、無い場合の費用は要求モデルの単価による換算です。使用量が足りない場合は `unreported` を記録します。不明な費用を含む合計は `null` です。[OpenAI の料金表](https://developers.openai.com/api/docs/pricing)
+報告された使用量はモデル別の公開 API 単価で USD に換算し、`cost_source: usage_priced` で記録します。応答モデルの報告があれば要求モデルと照合し、使用量が足りない場合は `unreported` を記録します。不明な費用を含む合計は `null` です。契約に基づく請求額は OpenAI 側で確認してください。
 
 ## 付随の送信
 
@@ -49,7 +51,7 @@ Claude Code は、プロンプトのほかに、使用の統計、誤りの報�
 
 ## 環境変数による差し替え
 
-次の変数は、利用者の環境の値のまま子のプロセスに渡ります。
+次の変数は、該当する処理に利用者の環境の値が渡ります。
 
 - `ANTHROPIC_BASE_URL`：claude の送り先
 - `HTTPS_PROXY` などのプロキシの変数：claude、gh、git、文法の取得の接続

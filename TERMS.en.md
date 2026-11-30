@@ -34,12 +34,14 @@
 
 ## Article 6 (Information Sent for Review)
 
-1. The Software formats, on the user's behalf, data that the user could pass to Claude Code on their own, and passes it to Claude Code in the user's environment.
-2. The kinds of information passed are listed in the table in the section "レビューの入力と Claude Code" (Review inputs and Claude Code) of SECURITY.md.
-3. When the user answers y, the user is deemed to have understood and approved that the information shown in the table is passed to Claude Code.
+1. The Software prepares the review materials and passes them to the user's chosen CLI, Claude Code or Codex CLI. The selected CLI runs in the user's environment.
+2. [Data destinations](docs/data-destinations.md) lists the types of materials, authentication methods, and destinations. See the [security policy](SECURITY.md#レビュー資料の組み立てと制限) for how the Software prepares and limits the materials.
+3. When the user runs `jigane run` in a terminal, the Software displays a transmission notice. The user reads the notice and enters `y` or `yes` to consent to sending the materials.
+
+   When running `jigane debug run` non-interactively, the user checks the destination and materials for the selected review group. The user gives consent with `--yes` and sets a limit in US dollars for the estimate with `--max-usd`. The Software starts the review only if it can confirm that the group estimate is at or below the specified limit.
 4. How Claude Code handles the information it receives follows the terms of Claude Code and Anthropic and the user's settings.
-5. When the user selects Codex, the Software sends review materials and the output schema to OpenAI (`chatgpt.com`) using the ChatGPT login saved by the Codex CLI. Materials may include diagrams, tables and code excerpts derived from the selected changes, and findings and evidence used for verification. They may also include reference material retrieved by Codex CLI from the selected MCP servers. [Data destinations](docs/data-destinations.md) lists the inputs and destinations.
-6. For an interactive Codex run, the user reviews the transmission notice and confirms it. For a non-interactive run, the user reviews the destination and materials for one review group and specifies an amount to compare with the group's USD estimate. The user gives consent with `--yes`. OpenAI handles the information under the user's agreement and settings and the applicable OpenAI terms.
+5. When the user selects Codex, the Software uses the ChatGPT login saved by the Codex CLI to send review materials and the output schema to OpenAI (`chatgpt.com`). The materials may include diagrams, tables, and code excerpts derived from the changes, as well as findings and evidence used for verification. The Codex CLI may also send material it retrieves from MCP servers that the user selects.
+6. OpenAI handles the information under the user's agreement and settings and the applicable OpenAI terms.
 
 ## Article 7 (Handling of Data)
 
@@ -86,4 +88,4 @@ Send inquiries through GitHub Issues in the repository (<https://github.com/koki
 ---
 
 Effective date: 2026-10-24
-Last updated: 2026-11-20
+Last updated: 2026-11-30

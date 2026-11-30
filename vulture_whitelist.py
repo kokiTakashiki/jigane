@@ -27,7 +27,8 @@ _.BOTTOM_TOP  # 同上
 _.RIGHT_LEFT  # 同上
 _.DOCS  # findings/records.py の ToolBasis。ToolBasis(raw["basis"]) が保存した文字列から引く
 _.RUN  # 同上
-_.MEDIUM  # groups/definitions.py の Effort。claude の --effort が取りうる値の全体を列挙で持つ
+_.MEDIUM  # groups/definitions.py の Effort。上流が受け付ける値を列挙で保持する
+_.MAX
 _.XHIGH  # 同上
 
 # --- 外のライブラリが名前で呼ぶ ---

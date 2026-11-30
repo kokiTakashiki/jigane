@@ -13,15 +13,12 @@ from jigane.commands.budget_argument import add_max_budget_argument
 from jigane.commands.context import Context
 from jigane.commands.exit_codes import EXIT_OK, EXIT_USAGE
 from jigane.commands.group_argument import add_group_argument
-from jigane.commands.mcp_argument import add_mcps_argument, load_mcp_selection
+from jigane.commands.mcp_argument import add_mcps_argument
 from jigane.commands.output import print_lines
-from jigane.llm_runs import codex
-from jigane.llm_runs.defaults import resolve_run_defaults
-from jigane.reviews.catalog import load_review
-from jigane.reviews.resolution import resolve_review
-from jigane.skills.assembly import AssemblyInput
+from jigane.commands.subcommands import run as run_subcommand
+from jigane.llm_runs.adapter import adapter_for, reference_prompt
+from jigane.llm_runs.defaults import discovery_budget
 from jigane.skills.launch_prompts import LaunchInput, LaunchPrompt, launch_prompts
-from jigane.skills.review_docs import read_docs_for_review
 from jigane.storage.agent_selection import Agent, load_agent
 
 DEFAULT_PAGE_SIZE = 5
@@ -78,22 +75,28 @@ def record_of(entry: LaunchPrompt) -> dict[str, object]:
 
 
 def run_prompt(args: argparse.Namespace, context: Context) -> int:
-    del context  # プロンプトの組み立ては LLM を呼ばない
-    uses_codex = load_agent() is Agent.CODEX
-    if uses_codex:
-        codex.check_options(max_budget_usd=args.max_budget_usd_per_call)
-    mcp = load_mcp_selection(args.mcps, args.group, args.mcp_guide, codex_cli=uses_codex)
-    review = load_review(resolve_review(args.review))
-    assembly = AssemblyInput.load(review, docs=read_docs_for_review(review, args.group))
-    budget = resolve_run_defaults(
-        args.group, None, None, max_budget_usd=args.max_budget_usd_per_call
-    ).budget
-    if uses_codex:
-        budget = codex.review_budget(budget)
-    entries = launch_prompts(LaunchInput(assembly, args.group, mcp, budget))
-    if mcp.reference_servers:
-        boundary = codex.review_boundary(uses_mcp=True)
-        entries = tuple(replace(entry, text=boundary + entry.text) for entry in entries)
+    # 未選択時は従来どおり Claude の既定で、実行と同じ資料・設定・計画を読む。
+    args.agent = load_agent() or Agent.CLAUDE
+    prepared = run_subcommand.prepare_run(args, context)
+    plan = prepared.plan
+    entries = launch_prompts(
+        LaunchInput(
+            prepared.assembly,
+            plan.group,
+            plan.mcp,
+            discovery_budget(
+                plan.group,
+                prepared.settings.budget,
+                has_spending_limit=prepared.settings.has_spending_limit,
+            ),
+            adapter_for(plan.agent).principle_numbers(),
+        )
+    )
+    if plan.mcp.reference_servers:
+        # Codex の参照 MCP 付き発見役は、送信時と同じ境界文まで表示する。
+        entries = tuple(
+            replace(entry, text=reference_prompt(entry.text, uses_mcp=True)) for entry in entries
+        )
     try:
         page, next_mark = page_of(entries, args.after, args.page_size)
     except UsageError as error:

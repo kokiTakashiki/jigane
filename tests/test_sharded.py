@@ -33,7 +33,7 @@ from jigane.findings.records import (
 )
 from jigane.groups.definitions import MICRO, SECURITY, GroupId
 from jigane.llm_runs import claude, codex, pricing
-from jigane.llm_runs.defaults import resolve_run_defaults
+from jigane.llm_runs.defaults import discovery_budget, resolve_run_defaults
 from jigane.llm_runs.finding_model import RoleSpec
 from jigane.llm_runs.launch_failure import Disposition, Stage
 from jigane.reviews.lifecycle import Review, create_feature_review
@@ -124,21 +124,22 @@ def test_discovery_sharding_uses_the_same_budget_basis_for_both_agents(
     for name in "abcdefghi" if count == shards.MAX_GROWN_SHARDS else "abcdef":
         (project / "src" / f"{name}.py").write_text("x = 1\n" * 6000, encoding="utf-8")
     assembly = AssemblyInput.load(create_feature_review(project, ["src"], "p"))
-    budget = resolve_run_defaults(group, None, None).budget
+    budget = resolve_run_defaults(group, None).budget
 
     def stops(basis: claude.RunBudget, tokens: int) -> bool:
         assert basis == budget
         return tokens >= token_limit
 
     monkeypatch.setattr(claude.RunBudget, "input_stops_run", stops)
-    compact_budget = codex.review_budget(budget)
+    login_budget = codex.review_budget(budget)
+    basis = discovery_budget(group, login_budget, has_spending_limit=False)
     expected = sharded.plan_shards(assembly, group, NO_MCP, budget)
-    actual = sharded.plan_shards(assembly, group, NO_MCP, compact_budget)
+    actual = sharded.plan_shards(assembly, group, NO_MCP, basis)
     assert actual == expected
     assert len(actual.prompts) == count
     if count == shards.MAX_GROWN_SHARDS:
         fake = FakeInvoke()
-        settings = claude.RunSettings(compact_budget, None, fake, has_spending_limit=False)
+        settings = claude.RunSettings(login_budget, None, fake, has_spending_limit=False)
         assert actual.grown_unfit
         with pytest.raises(discovery_errors.InputBudgetError, match="8 個まで増やしても"):
             sharded.run_sharded(spec_with([], group), assembly, settings)

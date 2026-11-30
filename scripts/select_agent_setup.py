@@ -4,11 +4,11 @@ import os
 import sys
 
 from jigane.git.process import find_executable, is_windows
+from jigane.llm_runs import codex_platform_supported
 from jigane.storage.agent_selection import (
     PROMPT,
     Agent,
     AgentSelectionError,
-    codex_supported,
     load_agent,
     parse_agent,
     save_agent,
@@ -19,7 +19,7 @@ def available_agents() -> list[Agent]:
     path = os.environ.get("PATH", "")
     if is_windows():
         return [Agent.CLAUDE] if find_executable("claude.exe", path) else []
-    supported = list(Agent) if codex_supported() else [Agent.CLAUDE]
+    supported = list(Agent) if codex_platform_supported() else [Agent.CLAUDE]
     return [agent for agent in supported if find_executable(agent, path)]
 
 

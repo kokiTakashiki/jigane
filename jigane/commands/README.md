@@ -15,7 +15,7 @@
 | `views/` | 表示の行を組み立てる部品です（標準出力へは書きません）。上限で止まった起動と見送った起動の行（`over_budget_lines`、`budget_stop_line`）は `views/findings.py` にあり、`show` と `run` が共有します |
 | `failures.describe` | 例外を、種類、見出し、理由、次の操作へ変換します |
 | `exit_codes` | 終了コードの定数を持ちます |
-| `budget_argument.add_max_budget_argument` | `--max-budget-usd-per-call` の引数を定義します。`run` と `estimate` が共有します |
+| `budget_argument.add_max_budget_argument` | `--max-budget-usd-per-call` の引数を定義します。`run`、`estimate`、`debug prompt` が共有します |
 | `group_argument` | 引数の群を入口で一度だけ `GroupId` に解き、群を取る引数を足します |
 | `mcp_argument` | `--mcps` の引数の定義と検証をします。`run` と `estimate` が共有します |
 | `consent` | `jigane run` が Claude Code CLI を起動する前に、利用者の同意を取ります |

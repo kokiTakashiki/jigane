@@ -21,6 +21,7 @@ hosts = [
 # ドメイン名の形をしているが、ホストではない文字列。コードや他言語の名前の参照で、構造では見分けられない。
 # 足すときは、その名前が接続先でないことを確かめる。
 names = [
+  "thread.started",
   "turn.completed",
   "item.completed",
   "pytest.fixture",

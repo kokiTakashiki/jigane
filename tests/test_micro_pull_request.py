@@ -34,7 +34,10 @@ def test_run_micro_on_diff_review() -> None:
     fake = MicroFake({1: [d_finding("D1", "edit.py")]})
     result = micro.run_micro(AssemblyInput.load(review), settings_for(fake, max_budget_usd=0.5))
     assert result.failed_shards == 0
-    assert result.run_state.target_files == len(shards.build_units(review))
+    assert result.run_state.target_files == 6
+    assert result.run_state.reviewed_files == 6
+    (discovery,) = fake.shard_prompts.values()
+    assert "旧側 gone.py（1–2 行）" in discovery
 
 
 @pytest.mark.usefixtures("pr")

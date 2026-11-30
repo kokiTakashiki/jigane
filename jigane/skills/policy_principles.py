@@ -18,7 +18,7 @@ from jigane.reviews.catalog import scope_files
 from jigane.skills import adversarial, macro, policy_figures
 from jigane.skills.assembly import AssemblyInput
 from jigane.skills.policy_figures import REGISTRY, FigureKey, PolicySections
-from jigane.skills.policy_principle_shapes import Shape, information_hiding_shapes, present_shapes
+from jigane.skills.policy_principle_shapes import Shape, present_shapes
 
 PROMPT = "macro_principles"
 
@@ -96,22 +96,29 @@ def principle_prompt(
     )
 
 
-def applicable_principles(
-    assembly: AssemblyInput, *, include_policy_only: bool = False
-) -> tuple[Viewpoint, ...]:
-    sections = policy_figures.shared_policy_sections(assembly)
-    shapes = present_shapes(assembly, sections.sequence)
-    if include_policy_only:
-        shapes |= information_hiding_shapes(assembly)
+def diagram_principles(assigned_principles: frozenset[str] | None = None) -> tuple[Viewpoint, ...]:
+    """通常の図の原則のうち、選んだエージェントがモデルを割り当てた候補。"""
     return tuple(
         principle
-        for principle in design_principles(include_policy_only=include_policy_only)
-        if SHAPES_BY_PRINCIPLE[principle] & shapes
+        for principle in design_principles()
+        if assigned_principles is None or principle.number in assigned_principles
     )
 
 
-def principle_prompts(assembly: AssemblyInput) -> tuple[PrinciplePrompt, ...]:
-    """問える図の形がある原則だけの、原則ごとのプロンプト。表の順（P1〜P4）で返す。"""
+def _applicable_principles(
+    assembly: AssemblyInput, *, assigned_principles: frozenset[str] | None = None
+) -> tuple[Viewpoint, ...]:
+    """モデルの割り当てがある候補から、図の形で問える原則を選ぶ。"""
+    sections = policy_figures.shared_policy_sections(assembly)
+    shapes = present_shapes(assembly, sections.sequence)
+    candidates = diagram_principles(assigned_principles)
+    return tuple(principle for principle in candidates if SHAPES_BY_PRINCIPLE[principle] & shapes)
+
+
+def principle_prompts(
+    assembly: AssemblyInput, *, assigned_principles: frozenset[str] | None = None
+) -> tuple[PrinciplePrompt, ...]:
+    """モデルの割り当てと問える図の形がある原則のプロンプト。観点表の順に返す。"""
     sections = policy_figures.shared_policy_sections(assembly)
     return tuple(
         PrinciplePrompt(
@@ -119,5 +126,5 @@ def principle_prompts(assembly: AssemblyInput) -> tuple[PrinciplePrompt, ...]:
             figure_keys=figure_keys_of(principle),
             prompt=principle_prompt(assembly, principle, sections),
         )
-        for principle in applicable_principles(assembly)
+        for principle in _applicable_principles(assembly, assigned_principles=assigned_principles)
     )

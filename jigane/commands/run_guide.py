@@ -6,6 +6,7 @@ from jigane.groups import viewpoints
 from jigane.groups.definitions import MACRO, MICRO, GroupId
 from jigane.groups.viewpoints import ViewpointKind
 from jigane.reviews.lifecycle import Review
+from jigane.skills.policy_principles import diagram_principles
 from jigane.skills.shards import ShardPlanKind, plan_kind_for
 from jigane.storage.store import ReviewKind
 
@@ -74,8 +75,10 @@ class RunGuide:
         return {"review_kind": self.review_kind.value, "text": self.text}
 
 
-def run_guide(review: Review, group: GroupId, *, include_policy_only: bool = False) -> RunGuide:
+def run_guide(
+    review: Review, group: GroupId, *, assigned_principles: frozenset[str] | None = None
+) -> RunGuide:
     if group is GroupId.MACRO:
-        principles = viewpoints.design_principles(include_policy_only=include_policy_only)
+        principles = diagram_principles(assigned_principles)
         return RunGuide(review.kind, _MACRO.format(principles=_span(principles)))
     return RunGuide(review.kind, _SHARD_GUIDE_TEXT[(plan_kind_for(group, review), group)])

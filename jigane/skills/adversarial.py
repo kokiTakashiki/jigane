@@ -4,14 +4,13 @@ import hashlib
 import json
 import logging
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import cache
 from importlib import resources
 from pathlib import Path
 from string import Template
 from typing import Any, Literal, cast
-from unicodedata import normalize
 
 from pydantic import BaseModel, ValidationError
 
@@ -23,6 +22,7 @@ from jigane.llm_runs import claude
 from jigane.llm_runs.claude_inputs import Role
 from jigane.llm_runs.claude_schema import json_schema_of
 from jigane.llm_runs.finding_model import KEY_DISCLOSED_AT
+from jigane.llm_runs.invocation import read_path_key
 from jigane.llm_runs.launch_failure import (
     CandidatesUnverified,
     Disposition,
@@ -31,8 +31,9 @@ from jigane.llm_runs.launch_failure import (
     VerificationLaunchFailed,
 )
 from jigane.llm_runs.prompt_stamp import PromptStamp
-from jigane.preconditions.integers import positive_int
 from jigane.skills import disclosed, input_budget, pipeline, shard_material, shared_rules
+from jigane.skills.deletion_material import EXCERPT_LIMITS
+from jigane.skills.deletion_references import Excerpt
 from jigane.skills.output_models import (
     AlternativeItem,
     DefenseItem,
@@ -44,6 +45,7 @@ from jigane.skills.output_models import (
 )
 
 LOGGER = logging.getLogger(__name__)
+_line_range = shard_material.line_range
 
 MAX_CANDIDATES_PER_INVOCATION = 10
 # 検証の分割 1 件を走らせる回数の上限。最初の 1 回と、一時の失敗のあとの 1 回
@@ -274,9 +276,9 @@ def _roles_for(form: Form) -> list[tuple[str, str, tuple[str, ...]]]:
 # 判定役へ渡す抜粋の上限。1 位置の行数は、反証役が確かめた範囲を判定役が足りると
 # 見なせる大きさとして 40 行、1 候補の位置数は 3 件、1 候補の合計は 6000 文字とする。
 # 超えた分は切り、足りない判定役は Read で読む。
-EXCERPT_MAX_LINES = 40
-EXCERPT_MAX_LOCATIONS = 3
-EXCERPT_MAX_CHARS = 6000
+EXCERPT_MAX_LINES = EXCERPT_LIMITS.lines
+EXCERPT_MAX_LOCATIONS = EXCERPT_LIMITS.locations
+EXCERPT_MAX_CHARS = EXCERPT_LIMITS.characters
 
 _PLACEHOLDER_NAMES: dict[str, str] = {
     Role.REBUTTAL: "challenges_json",
@@ -285,26 +287,10 @@ _PLACEHOLDER_NAMES: dict[str, str] = {
 }
 
 
-def _line_range(location: object) -> tuple[int, int, str] | None:
-    """位置の開始行、終了行、パスを取り出す。型や範囲が合わなければ None。"""
-    if not isinstance(location, dict):
-        return None
-    start = positive_int(location.get("start_line"))
-    end = positive_int(location.get("end_line"))
-    raw = location.get("path")
-    if start is None or end is None or not isinstance(raw, str):
-        return None
-    if end < start:
-        return None
-    return start, end, raw
-
-
 def _readable_lines(path: str, working_directory: Path) -> list[str] | None:
     """作業ディレクトリの中のファイルを行に分けて返す。外、秘密、読めないものは None。"""
     root = working_directory.resolve()
-    target = (root / path).resolve()
-    # 示された名前でも symlink の先の名前でも、秘密のファイルは読まない。抜粋は外へ送る
-    if claude.is_secret_file(path) or claude.is_secret_file(target.name):
+    if claude.protected_read_path(path):
         return None
     # レビュー対象のリンクは辿らず、上限を超えるファイルは読まない。None なら呼ぶ側の _excerpt が
     # その位置の抜粋を作らず、反証役の確かめた位置から外す
@@ -315,11 +301,6 @@ def _readable_lines(path: str, working_directory: Path) -> list[str] | None:
         return data.decode("utf-8").splitlines()
     except UnicodeDecodeError:
         return None
-
-
-def _excerpt_path_key(path: str) -> str:
-    # 大文字小文字や Unicode の合成の違いを同じファイルとして扱うファイルシステムがある。
-    return normalize("NFC", path).casefold()
 
 
 def _excerpt(
@@ -334,7 +315,7 @@ def _excerpt(
         return None
     start, end, raw = parsed
     path = claude.normalize_path(raw, working_directory)
-    if path is None or _excerpt_path_key(path) in excluded_path_keys:
+    if path is None or read_path_key(path) in excluded_path_keys:
         return None
     end = min(end, start + EXCERPT_MAX_LINES - 1)
     if presented_lines is None:
@@ -346,7 +327,7 @@ def _excerpt(
     else:
         # 提示資料の索引には根拠行の照合と同じパスを使う。除外は正規化後のパスで済ませる。
         indexed = presented_lines.get(raw, {})
-        if not _covers(indexed, start, end):
+        if not shard_material.covers(indexed, start, end):
             return None
         text = "\n".join(f"{n}: {indexed[n]}" for n in range(start, end + 1))
     return {"path": path, "start_line": start, "end_line": end, "text": text}
@@ -423,10 +404,7 @@ class _Split:
     group: GroupId
     presented_lines: shard_material.EvidenceLines | None = None
     excluded_excerpt_path_keys: frozenset[str] = frozenset()
-
-
-def _covers(lines: dict[int, str], start: int, end: int) -> bool:
-    return end - start < len(lines) and all(n in lines for n in range(start, end + 1))
+    deletion_excerpts: dict[int, tuple[Excerpt, ...]] = field(default_factory=dict)
 
 
 def _presented(location: object, lines: shard_material.EvidenceLines) -> bool:
@@ -434,7 +412,7 @@ def _presented(location: object, lines: shard_material.EvidenceLines) -> bool:
     if position is None:
         return False
     start, end, path = position
-    return _covers(lines.get(path, {}), start, end)
+    return shard_material.covers(lines.get(path, {}), start, end)
 
 
 def _static_output_issue(item: RoleItem, lines: shard_material.EvidenceLines) -> str | None:
@@ -451,32 +429,34 @@ def _static_output_issue(item: RoleItem, lines: shard_material.EvidenceLines) ->
     return None
 
 
-def _missing_candidates(
-    candidates: tuple[dict[str, Any], ...], lines: shard_material.EvidenceLines | None
-) -> list[int]:
-    if lines is None:
-        return []
-    return [
-        number
-        for number, candidate in enumerate(candidates)
-        if not (locations := candidate.get("evidence"))
-        or not all(_presented(location, lines) for location in locations)
-    ]
-
-
 def _checked_role_items(
     indexed: dict[int, RoleItem],
     local: dict[int, int],
-    lines: shard_material.EvidenceLines | None,
+    lines_for: Callable[[int], shard_material.EvidenceLines | None],
     missing_material: Callable[[int, str], None],
 ) -> dict[int, RoleItem]:
     checked = {local[position]: item for position, item in indexed.items() if position in local}
-    if lines is not None:
-        for number, item in tuple(checked.items()):
-            if (issue := _static_output_issue(item, lines)) is not None:
-                missing_material(number, issue)
-                del checked[number]
+    for number, item in tuple(checked.items()):
+        lines = lines_for(number)
+        if lines is not None and (issue := _static_output_issue(item, lines)) is not None:
+            missing_material(number, issue)
+            del checked[number]
     return checked
+
+
+def _missing_candidates(
+    candidates: tuple[dict[str, Any], ...],
+    lines_for: Callable[[int], shard_material.EvidenceLines | None],
+) -> list[int]:
+    return [
+        number
+        for number, candidate in enumerate(candidates)
+        if (lines := lines_for(number)) is not None
+        and (
+            not (locations := candidate.get("evidence"))
+            or not all(_presented(location, lines) for location in locations)
+        )
+    ]
 
 
 def _render_checked(
@@ -501,18 +481,25 @@ def _rebuttal_material(
     working_directory: Path,
     split: _Split,
     *,
-    allow_tools: bool,
+    read_tree_excerpts: bool,
+    deletion_positions: set[int],
 ) -> dict[str, object]:
-    if not allow_tools and split.presented_lines is None:
+    if not read_tree_excerpts and split.presented_lines is None:
         # 差分以外の静的な資料では、座標を資料と一緒に判定役へ渡す。
         return {"challenges_json": list(rebuttals.values()), "excerpts_json": []}
     # 位置と抜粋は excerpts_json に移し、challenges_json からは外す。
     return {
         "challenges_json": [
-            {k: v for k, v in item.items() if k != "checked"} for item in rebuttals.values()
+            item
+            if index in deletion_positions
+            else {k: v for k, v in item.items() if k != "checked"}
+            for index, item in rebuttals.items()
         ],
         "excerpts_json": _checked_excerpts(
-            rebuttals, working_directory, split.excluded_excerpt_path_keys, split.presented_lines
+            {index: item for index, item in rebuttals.items() if index not in deletion_positions},
+            working_directory,
+            split.excluded_excerpt_path_keys,
+            split.presented_lines,
         ),
     }
 
@@ -524,7 +511,8 @@ def _role_values(
     working_directory: Path,
     split: _Split,
     *,
-    allow_tools: bool,
+    read_tree_excerpts: bool,
+    deletion_positions: set[int],
 ) -> dict[str, object]:
     values: dict[str, object] = {"candidates_json": _indexed(candidates)}
     for name, items in shown.items():
@@ -532,10 +520,36 @@ def _role_values(
     if prompt_name == Role.JUDGE_REBUTTAL:
         values.update(
             _rebuttal_material(
-                shown[Role.REBUTTAL], working_directory, split, allow_tools=allow_tools
+                shown[Role.REBUTTAL],
+                working_directory,
+                split,
+                read_tree_excerpts=read_tree_excerpts,
+                deletion_positions=deletion_positions,
             )
         )
     return values
+
+
+def _deletion_changes(
+    changes: str, subset: list[int], excerpts_by_number: dict[int, tuple[Excerpt, ...]]
+) -> str:
+    sections = []
+    for index, number in enumerate(subset):
+        if excerpts := excerpts_by_number.get(number):
+            sections.append(f"候補 {index}\n\n" + "\n\n".join(part.render() for part in excerpts))
+    if not sections:
+        return changes
+    return "\n\n".join(
+        (
+            changes,
+            (
+                "### 削除に関する候補の根拠\n\n提示された抜粋を照合してください。"
+                "旧側の位置は作業ディレクトリから読み直せません。"
+                "この候補の checked と recheck は、候補に提示した行の範囲に絞ってください。"
+            ),
+            *sections,
+        )
+    )
 
 
 def _missing_output_records(
@@ -593,7 +607,10 @@ def _verify_split(
     outputs: dict[str, dict[int, RoleItem]] = {}
     left_unverified: list[UnverifiedCandidate] = []
     without_materials: set[int] = set()
-    presented_lines = split.presented_lines
+    deletion_lines = {
+        number: shard_material.excerpt_lines(excerpts)
+        for number, excerpts in split.deletion_excerpts.items()
+    }
 
     def missing_material(number: int, role: str, message: str) -> None:
         failures.append(
@@ -615,7 +632,10 @@ def _verify_split(
     def available(numbers: Iterable[int]) -> list[int]:
         return [number for number in numbers if number not in without_materials]
 
-    for number in _missing_candidates(candidates, presented_lines):
+    def lines_for(number: int) -> shard_material.EvidenceLines | None:
+        return deletion_lines.get(number, split.presented_lines)
+
+    for number in _missing_candidates(candidates, lines_for):
         missing_material(number, form, "提示資料に候補の根拠行がありません")
 
     def run_role(
@@ -637,10 +657,19 @@ def _verify_split(
             shown,
             working_directory,
             split,
-            allow_tools=settings.allow_tools,
+            read_tree_excerpts=settings.allow_tools and not settings.static_verification,
+            deletion_positions={
+                index for index, number in local.items() if number in deletion_lines
+            },
         )
         rendered = _render_checked(
-            prompt_name, changes, values, settings, role, split, budget_stops
+            prompt_name,
+            _deletion_changes(changes, subset, split.deletion_excerpts),
+            values,
+            settings,
+            role,
+            split,
+            budget_stops,
         )
         invocation = settings.invocation(
             prompt=rendered.text,
@@ -667,7 +696,7 @@ def _verify_split(
         return _checked_role_items(
             indexed,
             local,
-            presented_lines,
+            lines_for,
             lambda number, issue: missing_material(number, role, issue),
         )
 
@@ -774,6 +803,27 @@ def _debate_output(form: Form, outputs: dict[str, dict[int, RoleItem]], i: int) 
     }
 
 
+type DeletionEvidenceFor = Callable[[dict[str, Any]], shard_material.DeletionEvidence | None]
+
+
+def _candidate_excerpts(
+    candidates: list[dict[str, Any]],
+    evidence_for: DeletionEvidenceFor | None,
+    excluded_path_keys: frozenset[str],
+) -> dict[int, tuple[Excerpt, ...]]:
+    if evidence_for is None:
+        return {}
+    return {
+        index: tuple(
+            part
+            for part in evidence.excerpts(candidate.get("evidence", ()))
+            if read_path_key(part.path) not in excluded_path_keys
+        )
+        for index, candidate in enumerate(candidates)
+        if (evidence := evidence_for(candidate)) is not None
+    }
+
+
 def verify(
     candidates: list[dict[str, Any]],
     *,
@@ -782,6 +832,7 @@ def verify(
     working_directory: Path,
     settings: claude.RunSettings,
     presented_lines: shard_material.EvidenceLines | None = None,
+    deletion_evidence_for: DeletionEvidenceFor | None = None,
 ) -> VerificationOutcome:
     findings: list[VerifiedCandidate] = []
     invocations: list[RoleInvocationRecord] = []
@@ -791,10 +842,11 @@ def verify(
     failures: list[StoredFailure] = []
     excluded_path_keys: frozenset[str] = frozenset()
     if isinstance(changes, VerificationChanges):
-        excluded_path_keys = frozenset(map(_excerpt_path_key, changes.excluded_excerpt_paths))
+        excluded_path_keys = frozenset(map(read_path_key, changes.excluded_excerpt_paths))
         changes = changes.text
     for split_index, (form, split) in enumerate(split_candidates(candidates)):
         materials = changes(split) if callable(changes) else changes
+        deletion_excerpts = _candidate_excerpts(split, deletion_evidence_for, excluded_path_keys)
         # 走らせ直しの契機になった失敗。次の実行の結果で扱いが決まるまで確定しない
         pending: _SplitFailedError | None = None
         for attempt in range(1, MAX_SPLIT_ATTEMPTS + 1):
@@ -807,6 +859,7 @@ def verify(
                         group,
                         presented_lines,
                         excluded_path_keys,
+                        deletion_excerpts,
                     ),
                     changes=materials,
                     working_directory=working_directory,

@@ -1,8 +1,8 @@
 """gates.json の違反と警告の一件の型。強さと出所を一か所で持ち、gates.json の形と往復させる。
 
-gates.json の全体の形（版 4）は次のとおり。
+gates.json の全体の形（保存は版 5、読み込みは版 4 と 5）は次のとおり。
 
-- `format`: 形の版。現行の版以外は flaky.gates の load_gates が止める。
+- `format`: 形の版。flaky.gates の load_gates が項目より先に検査する。
 - 番号の台帳の鍵: NumberLedger.to_json が書き、from_json が読む。どれも必須で、
   無ければ読む境で ValueError にする。
 - `violations`、`warnings`: GateEntry.to_json の列。
@@ -25,6 +25,7 @@ class GateSource(StrEnum):
     FLAKY = "flaky"
     REGEX = "regex"
     UNREADABLE = "unreadable"
+    MICRO_SELECTION = "micro_selection"
 
 
 class GateSeverity(StrEnum):
@@ -34,6 +35,7 @@ class GateSeverity(StrEnum):
     REGEX_WARNING = "warning"
     REGEX_NIT = "nit"
     UNREADABLE = "unreadable"
+    MICRO_SELECTION = "micro_selection"
 
     @property
     def source(self) -> GateSource:
@@ -42,6 +44,8 @@ class GateSeverity(StrEnum):
                 return GateSource.FLAKY
             case GateSeverity.UNREADABLE:
                 return GateSource.UNREADABLE
+            case GateSeverity.MICRO_SELECTION:
+                return GateSource.MICRO_SELECTION
             case GateSeverity.REGEX_WARNING | GateSeverity.REGEX_NIT:
                 return GateSource.REGEX
 
@@ -72,11 +76,17 @@ class UnreadableDetail:
     side: TreeSide
 
 
+@dataclass(frozen=True)
+class MicroSelectionDetail:
+    """実装レビューの対象が空のときの警告。根拠は変更前の位置に置く。"""
+
+
 # 出所 -> 固有の欄の型
 _DETAIL_TYPES: dict[GateSource, type] = {
     GateSource.FLAKY: FlakyDetail,
     GateSource.REGEX: RegexDetail,
     GateSource.UNREADABLE: UnreadableDetail,
+    GateSource.MICRO_SELECTION: MicroSelectionDetail,
 }
 
 
@@ -104,14 +114,14 @@ class GateEntry:
     excerpt: str
     explanation: dict[str, Any]
     severity: GateSeverity
-    detail: FlakyDetail | RegexDetail | UnreadableDetail
+    detail: FlakyDetail | RegexDetail | UnreadableDetail | MicroSelectionDetail
     state: GateState = Active()
 
     def __post_init__(self) -> None:
         if type(self.detail) is not _DETAIL_TYPES[self.severity.source]:
             raise ValueError(f"強さ {self.severity} と固有の欄の型が合いません: {self.number}")
         if isinstance(self.state, Allowed) and self.severity.source is not GateSource.REGEX:
-            # flaky の外しは検出の段で注記が吸収する。読めない記述は外す注記を持たない
+            # flaky の外しは検出の段で注記が吸収する。ほかの出所は外す注記を持たない
             raise ValueError(
                 f"この出所の札は外せません。外せるのは正規表現の札だけです: {self.number}"
             )
@@ -188,6 +198,10 @@ class GateEntry:
                 severity=GateSeverity.UNREADABLE,
                 detail=UnreadableDetail(kind, TreeSide(data["side"])),
             )
+        if source is GateSource.MICRO_SELECTION:
+            return cls(
+                **common, severity=GateSeverity.MICRO_SELECTION, detail=MicroSelectionDetail()
+            )
         detail = FlakyDetail(
             reason=data["reason"],
             cause=data["cause"],
@@ -201,7 +215,8 @@ class GateEntry:
 
 
 # gates.json の形の版
-GATES_FORMAT = 4
+GATES_FORMAT = 5
+OLDEST_GATES_FORMAT = 4
 
 
 class GateKind(StrEnum):
@@ -329,7 +344,7 @@ class Gates:
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> "Gates":
-        """現行の形（版 4）だけを厳しく読む。版の検査は load_gates が済ませている。"""
+        """共通の形を読む。版の検査は load_gates が済ませている。"""
         return cls(
             tuple(GateEntry.from_json(entry) for entry in data["violations"]),
             tuple(GateEntry.from_json(entry) for entry in data["warnings"]),

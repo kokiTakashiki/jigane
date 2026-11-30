@@ -15,10 +15,12 @@ from pr_support import URL, clone_bare, commit_all, git
 from jigane.commands import main
 from jigane.commands.exit_codes import EXIT_OK
 from jigane.git import process
-from jigane.git.process import CLAUDE_BINARY_ENVIRONMENT
 from jigane.groups.definitions import GroupId
 from jigane.languages.grammars import CACHE_ENV
-from jigane.llm_runs.claude import REVIEWER_STRIPPED_ENVIRONMENT_VARIABLES
+from jigane.llm_runs.claude import (
+    CLAUDE_BINARY_ENVIRONMENT,
+    REVIEWER_STRIPPED_ENVIRONMENT_VARIABLES,
+)
 from jigane.skills import policy_principles
 from jigane.skills.policy_principle_shapes import Shape
 from jigane.storage.agent_selection import Agent, save_agent

@@ -1,10 +1,11 @@
-"""`--max-budget-usd-per-call` の引数の定義。`run` と `estimate` が同じものを使う。"""
+"""`run`、`estimate`、`debug prompt` が使う 1 起動の予算引数。"""
 
 import argparse
 import math
 from typing import Any
 
 from jigane.groups.definitions import DIAGRAM_SHAPE, GROUPS, PRINCIPLE_RUNS
+from jigane.groups.policy_runs import PolicyShape
 from jigane.llm_runs.defaults import resolve_run_defaults
 
 
@@ -21,7 +22,7 @@ def positive_finite_usd(text: str) -> float:
 
 def _budget_defaults_text() -> str:
     budgets = {
-        group: resolve_run_defaults(group.identifier, None, None).budget.max_budget_usd
+        group: resolve_run_defaults(group.identifier, None).budget.max_budget_usd
         for group in GROUPS
     }
     return "、".join(f"{group.label}は {budget:g} USD" for group, budget in budgets.items())
@@ -60,19 +61,23 @@ def _policy_diagram_text() -> str:
 
 
 def add_max_budget_argument(parser: argparse.ArgumentParser) -> None:
+    design_limit = PolicyShape.DESIGN.run_shape.max_budget_usd
     parser.add_argument(
         "--max-budget-usd-per-call",
         type=positive_finite_usd,
         default=None,
         help=(
-            "Claude Code CLI の 1 回の起動あたりの上限の目安です（USD。超えることがあります）。"
+            "1 回の起動前検査の上限です（USD）。"
             "有限で 0 より大きい値だけを受けます。"
-            f"省略すると群の既定（{_budget_defaults_text()}）を使います。"
+            f"省略すると群の基準額（{_budget_defaults_text()}）と形ごとの既定を使います。"
             f"{_policy_diagram_text()}"
+            f"設計書の形の基準額は {design_limit:g} USD です。"
             "設計書の形は起動が 1 回なので、この値が実行全体の目安になります。"
             "実装とセキュリティはシャードと役ごとに複数回起動するため、"
             "実行全体ではこの数倍を使うことがあります。"
-            "見込みが目安以上のときは、警告して続けます。"
-            "estimate では、この値で上限を決めた見積もりを出します"
+            "入力と出力の見込みが起動前検査の上限に達する起動は見送ります。"
+            "Claude Code CLI に渡す上限の目安は最後の往復で超えることがあります。"
+            "Codex CLI を選んだ場合は jigane の起動前検査に適用します。"
+            "estimate では、この値で上限を決めた見積もりを出します。"
         ),
     )

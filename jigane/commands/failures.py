@@ -22,7 +22,7 @@ from jigane.git.process import CommandError
 from jigane.groups.definitions import GROUP_BY_ID
 from jigane.languages.grammars import FETCH_COMMAND, GrammarError
 from jigane.languages.registry import LanguagePluginUnavailableError
-from jigane.llm_runs.claude import ClaudeInvocationError
+from jigane.llm_runs.invocation import InvocationError
 from jigane.reviews.lifecycle import ReviewError
 from jigane.sequence.roots import SequenceError
 from jigane.skills.discovery_errors import DiscoveryError, InputBudgetError
@@ -198,7 +198,7 @@ KINDS: tuple[tuple[type[BaseException], Kind], ...] = (
         ),
     ),
     (
-        ClaudeInvocationError,
+        InvocationError,
         Kind(
             "claude",
             "Claude Code CLI の呼び出しに失敗しました",

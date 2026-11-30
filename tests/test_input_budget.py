@@ -19,11 +19,12 @@ from fakes import (
 from shard_prompt_support import shard_prompt
 
 from jigane.commands import main
-from jigane.commands.exit_codes import EXIT_OK, EXIT_PROCESSING_FAILURE
+from jigane.commands.exit_codes import EXIT_INCOMPLETE_COVERAGE, EXIT_OK
 from jigane.commands.subcommands.run import failure_reason_lines, group_defaults
 from jigane.groups.definitions import MACRO, MICRO
 from jigane.llm_runs import claude, pricing
 from jigane.llm_runs.cost import Measured
+from jigane.llm_runs.defaults import resolve_run_defaults
 from jigane.llm_runs.launch_failure import Disposition
 from jigane.reviews.lifecycle import Review, create_feature_review
 from jigane.skills import (
@@ -54,18 +55,12 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return root
 
 
-def shard_costs(review: Review) -> list[float]:
+def shard_prompt_sizes(review: Review) -> list[int]:
+    assembly = AssemblyInput.load(review)
     shard_list = shards.assign_shards(shards.build_units(review), shards.FullTextShard)
     total = len(shard_list)
     return [
-        pricing.estimate_input_tokens(
-            len(
-                shard_prompt(MICRO, AssemblyInput.load(review), shard, i + 1, total).encode(
-                    "utf-8"
-                )
-            )
-        )
-        * PRICE_PER_TOKEN
+        len(shard_prompt(MICRO, assembly, shard, i + 1, total).encode("utf-8"))
         for i, shard in enumerate(shard_list)
     ]
 
@@ -95,7 +90,10 @@ def test_invocation_passes_reduced_budget_to_cli() -> None:
 def test_shard_stopped_before_calling_when_estimate_reaches_limit(project: Path) -> None:
     review = create_feature_review(project, ["src"], "p")
     clear_policy(review)
-    big, small = shard_costs(review)
+    big, small = (
+        pricing.estimate_input_tokens(size) * PRICE_PER_TOKEN
+        for size in shard_prompt_sizes(review)
+    )
     assert big > small
     fake = MicroFake({1: [], 2: []})
     # 大きいシャードだけが、引いた値が上限の半分を割る
@@ -255,22 +253,23 @@ def test_show_json_carries_over_budget_for_the_run_band(
 def test_run_output_lists_stopped_roles(project: Path, capsys: pytest.CaptureFixture[str]) -> None:
     review = create_feature_review(project, ["src"], "p")
     clear_policy(review)
-    big, small = shard_costs(review)
     fake = MicroFake({1: [], 2: []})
     # 起動前の判定は書き込みと出力の見込みを足した額を CLI に渡す上限と比べる。
     # 止まり始める上限は、その額に余裕（読み出しと出力の分）を足したもの。大きい側だけが止まる上限
-    reserved = claude.RunBudget("m", 1.0, reserve_margin=True, output_allowance_tokens=4_000)
+    reserved = resolve_run_defaults(MICRO, None).budget
     thresholds = []
-    for cost in (big, small):
-        tokens = round(cost / PRICE_PER_TOKEN)
-        margin = 1.0 - (reserved.cli_usd(tokens) or 0.0)
-        thresholds.append(reserved.launch_cost(tokens).usd + margin)
+    for size in shard_prompt_sizes(review):
+        tokens = reserved.prompt_tokens(size)
+        cli_usd = reserved.cli_usd(tokens, 1.0)
+        assert cli_usd is not None
+        thresholds.append(reserved.launch_cost(tokens).usd + (1.0 - cli_usd))
     budget = f"{(thresholds[0] + thresholds[1]) / 2:.6f}"
     code = main(
-        ["run", str(review.id), "micro", "--model", "m", "--max-budget-usd-per-call", budget],
+        ["run", str(review.id), "micro", "--max-budget-usd-per-call", budget],
         invoke=fake,
     )
-    assert code != EXIT_PROCESSING_FAILURE
+    assert code == EXIT_INCOMPLETE_COVERAGE
+    assert len(fake.calls) == 1
     assert "起動せず: 発見役（シャード 0）、入力の見積もり " in capsys.readouterr().out
 
 

@@ -6,7 +6,13 @@ from typing import Any, assert_never
 
 from jigane.design.review_documents import attachment_candidates
 from jigane.findings.records import HistoryLoad, load_findings_state
-from jigane.gates.entry import Allowed, FlakyDetail, RegexDetail, UnreadableDetail
+from jigane.gates.entry import (
+    Allowed,
+    FlakyDetail,
+    MicroSelectionDetail,
+    RegexDetail,
+    UnreadableDetail,
+)
 from jigane.gates.tree_side import TreeSide
 from jigane.groups.definitions import GROUPS
 from jigane.judgment_map.classification import Segment
@@ -319,6 +325,8 @@ def gate_lines(review: Review) -> list[str]:
             case UnreadableDetail(side=side):
                 label = "（変更前）" if side is TreeSide.BEFORE else ""
                 lines.append(f"{head}{label} {entry.explanation['text']}")
+            case MicroSelectionDetail():
+                lines.append(f"{head}（変更前） {entry.explanation['text']}")
     return lines
 
 

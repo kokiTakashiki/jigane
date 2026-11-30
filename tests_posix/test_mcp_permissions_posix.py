@@ -2,6 +2,8 @@
 
 import logging
 import os
+import shlex
+import stat
 import sys
 from pathlib import Path
 
@@ -30,7 +32,9 @@ def test_load_warns_when_native_config_is_broadly_accessible(
     with caplog.at_level(logging.WARNING, logger="jigane.skills.mcp"):
         selection = McpSelection.load(("mobile-sec",))
     assert selection.names == ("mobile-sec",)
-    assert len([message for message in caplog.messages if "権限" in message]) == warning_count
+    path = _registration().resolve()
+    warning = f"{path} の権限を絞ってください（chmod 600 {shlex.quote(str(path))}）"
+    assert caplog.messages == [warning] * warning_count
 
 
 @pytest.mark.parametrize("command", ["run", "estimate"])
@@ -69,6 +73,39 @@ def test_config_directory_must_not_be_writable_by_others() -> None:
         McpSelection.load(("mobile-sec",))
 
 
+@pytest.mark.parametrize("directory", [False, True], ids=["file", "directory"])
+def test_registration_owner_must_be_the_running_user(
+    monkeypatch: pytest.MonkeyPatch, *, directory: bool
+) -> None:
+    write_mcp(("mobile-sec",))
+    target = _registration().resolve()
+    if directory:
+        target = target.parent
+    lstat = Path.lstat
+
+    def foreign_owner(path: Path) -> os.stat_result:
+        info = lstat(path)
+        if path != target:
+            return info
+        fields = list(info)
+        fields[stat.ST_UID] = info.st_uid + 1
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "lstat", foreign_owner)
+    with pytest.raises(SecurityConfigError) as raised:
+        McpSelection.load(("mobile-sec",))
+    assert str(raised.value) == f"MCP の設定の所有者を実行ユーザーにしてください: {target}"
+
+
+def test_readable_config_directory_keeps_existing_posix_behavior(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    write_mcp(("mobile-sec",))
+    _registration().parent.chmod(0o755)
+    assert McpSelection.load(("mobile-sec",)).names == ("mobile-sec",)
+    assert not caplog.messages
+
+
 def test_registration_home_is_checked_for_both_clis(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -76,9 +113,9 @@ def test_registration_home_is_checked_for_both_clis(
     registrations.mkdir()
     registrations.chmod(0o777)
     monkeypatch.setenv("JIGANE_MCP_HOME", str(registrations))
-    for codex_cli in (False, True):
+    for agent in Agent:
         with pytest.raises(ReviewError, match="chmod 700"):
-            McpSelection.load(("mobile-sec",), codex_cli=codex_cli)
+            McpSelection.load(("mobile-sec",), agent=agent)
 
 
 @pytest.mark.parametrize("kind", ["fifo", "symlink", "directory"])

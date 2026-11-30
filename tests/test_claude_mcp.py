@@ -17,6 +17,7 @@ from jigane.llm_runs import claude
 from jigane.llm_runs.cost import Measured
 from jigane.reviews.lifecycle import create_feature_review
 from jigane.skills.mcp import SecurityConfigError
+from jigane.storage.agent_selection import Agent
 
 project = test_security.project
 
@@ -33,13 +34,17 @@ RESULT = {
 
 
 @pytest.mark.parametrize(
-    "codex_cli",
-    [False, pytest.param(True, marks=pytest.mark.skipif(is_windows(), reason="stdio は POSIX"))],
+    "agent",
+    [
+        Agent.CLAUDE,
+        pytest.param(Agent.CODEX, marks=pytest.mark.skipif(is_windows(), reason="stdio は POSIX")),
+    ],
 )
 def test_mcp_selection_binds_existing_registration(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, codex_cli: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent: Agent
 ) -> None:
     monkeypatch.setenv("JIGANE_MCP_HOME", str(tmp_path))
+    codex_cli = agent is Agent.CODEX
     names = ("z-ref", "a_ref")
     directory = tmp_path / ("mcp-codex" if codex_cli else "mcp-claude")
     directory.mkdir(mode=0o700)
@@ -54,9 +59,7 @@ def test_mcp_selection_binds_existing_registration(
         '[mcps.a_ref]\nuse_for = "second"\n[mcps.z-ref]\nuse_for = " first "\n',
         encoding="utf-8",
     )
-    selection = load_mcp_selection(
-        (*names, names[0]), GroupId.SECURITY, guide, codex_cli=codex_cli
-    )
+    selection = load_mcp_selection((*names, names[0]), GroupId.SECURITY, guide, agent=agent)
     assert selection.names == names
     assert tuple(server.use_for for server in selection.servers) == ("first", "second")
     resolved = tuple(path.resolve() for path in paths)
@@ -75,9 +78,9 @@ def test_mcp_selection_binds_existing_registration(
         selection.require_outside(tmp_path)
     monkeypatch.setenv("JIGANE_MCP_HOME", str(tmp_path / "missing"))
     with pytest.raises(SecurityConfigError, match="半角英数字"):
-        load_mcp_selection(("../refs",), GroupId.SECURITY, guide, codex_cli=codex_cli)
+        load_mcp_selection(("../refs",), GroupId.SECURITY, guide, agent=agent)
     with pytest.raises(SecurityConfigError, match="同じ集合ではありません"):
-        load_mcp_selection(("refs",), GroupId.SECURITY, guide, codex_cli=codex_cli)
+        load_mcp_selection(("refs",), GroupId.SECURITY, guide, agent=agent)
 
 
 def _init(status: str = "connected", *other_names: str) -> dict[str, object]:
@@ -259,6 +262,7 @@ def test_mcp_failure_preserves_only_completed_reads(
     )
     with pytest.raises(claude.ClaudeInvocationError, match="MCP の呼び出しに失敗") as error:
         claude.run(invocation, runner=fake_runner(stdout, stderr=PRIVATE))
+    assert error.value.record.mcp_started_servers == ("refs", "other")
     assert error.value.record.mcp_read_servers == ("refs",)
     assert PRIVATE not in str(error.value) + json.dumps(error.value.record.as_row())
 
@@ -274,6 +278,7 @@ def test_mcp_timeout_keeps_completed_reads(tmp_path: Path) -> None:
     with pytest.raises(claude.ClaudeInvocationError) as error:
         claude.run(invocation, runner=runner)
     assert error.value.kind is claude.FailureKind.TIMEOUT
+    assert error.value.record.mcp_started_servers == ("refs",)
     assert error.value.record.mcp_read_servers == ("refs",)
     assert error.value.__cause__ is None
 
@@ -356,16 +361,18 @@ def test_mcp_terminal_failure_keeps_its_budget_classification(tmp_path: Path) ->
     assert error.value.record.terminal_reason is None
 
 
-def test_mcp_selected_server_missing_from_init_is_a_failure(tmp_path: Path) -> None:
+@pytest.mark.parametrize("status", [None, "pending"])
+def test_mcp_unconfirmed_selected_server_is_a_failure(tmp_path: Path, status: str | None) -> None:
     invocation = make_invocation(
-        tmp_path, mcp_configs=(tmp_path / "mcp.json",), mcp_server_names=("refs", "missing")
+        tmp_path, mcp_configs=(tmp_path / "mcp.json",), mcp_server_names=("refs", "other")
     )
-    runner = fake_runner(_stream(_init(), RESULT))
+    runner = fake_runner(_stream(_init(status, "other") if status else _init(), RESULT))
     with pytest.raises(
         claude.ClaudeInvocationError, match="MCP 実行の結果を確認できませんでした"
     ) as error:
         claude.run(invocation, runner=runner)
     assert error.value.kind is claude.FailureKind.BAD_OUTPUT
+    assert error.value.record.mcp_started_servers == (("other",) if status else ("refs",))
     assert error.value.record.cost == Measured(0.012)
 
 

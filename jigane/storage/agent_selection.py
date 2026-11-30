@@ -1,7 +1,6 @@
 """利用者が選んだレビューエージェントの保存。"""
 
 import json
-import sys
 from enum import StrEnum
 
 from jigane.storage.atomic_write import write_text_atomic
@@ -19,10 +18,6 @@ class AgentSelectionError(Exception):
 
 
 AGENT_FILE = "agent.json"
-
-
-def codex_supported() -> bool:
-    return sys.platform in {"darwin", "linux"}  # noqa: TID251 Codex の対応 OS を判定する
 
 
 PROMPT = "レビューエージェントを選んでください（claude: Claude Code / codex: Codex）: "

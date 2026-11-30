@@ -76,9 +76,14 @@ def _imports(indexes: Indexes, importer: str, imported: str) -> bool:
         sources = index.imported.get(importer)
         if module is None or sources is None:
             continue
-        if any(name == module or name.startswith(module + ".") for name in sources.values()):
+        if any(module in import_name_prefixes(name) for name in sources.values()):
             return True
     return False
+
+
+def import_name_prefixes(name: str) -> tuple[str, ...]:
+    """取り込んだ修飾名そのものと、取り込み元になりうるモジュール名。"""
+    return (name, *(name[:i] for i, char in enumerate(name) if char == "."))
 
 
 def history_source(review: Review) -> tuple[Path, str] | None:

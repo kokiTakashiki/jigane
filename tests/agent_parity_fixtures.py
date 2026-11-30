@@ -7,13 +7,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fakes import RECORD
+from fakes import RECORD, MacroFake, discovered
 from pr_support import commit_all, git
 
 from jigane.commands import main
 from jigane.commands.subcommands import run as run_subcommand
 from jigane.design.review_documents import create_design_doc_review
-from jigane.git import process
 from jigane.groups.definitions import GroupId
 from jigane.llm_runs import claude, codex, pricing
 from jigane.llm_runs.adapter import adapter_for
@@ -44,6 +43,7 @@ DESIGN = "# 設計\n\n## 目的\n\n`sample` は項目を返す。\n"
 class AgentPlan:
     calls: tuple[Invocation, ...]
     estimated_bytes: int
+    result: run_subcommand.RunJson
 
     @property
     def bodies(self) -> tuple[str, ...]:
@@ -117,6 +117,20 @@ def _create_review(root: Path, case: str, group: GroupId) -> Review:
     return create_range_review(root, "HEAD~1..HEAD", case)
 
 
+def _macro_findings(case: str) -> list[dict[str, Any]]:
+    path, line = ("design.md", 5) if case == "design" else ("sample.py", 1)
+    main_finding = discovered("M2", path)
+    main_finding["evidence"] = [{"path": path, "start_line": line, "end_line": line}]
+    if case == "design":
+        return [main_finding]
+    principle_finding = discovered("P1", "sample.py")
+    principle_finding["evidence"] = [
+        {"path": "sample.py", "start_line": 4, "end_line": 4},
+        {"path": "use.py", "start_line": 2, "end_line": 2},
+    ]
+    return [main_finding, principle_finding]
+
+
 @pytest.fixture
 def plans(
     request: pytest.FixtureRequest,
@@ -138,19 +152,19 @@ def plans(
     def unexpected_launch(*_args: object, **_kwargs: object) -> InvocationResult:
         pytest.fail("外部のレビュー CLI は起動しない")
 
-    monkeypatch.setattr(process, "run_codex_resolved", unexpected_launch)
+    monkeypatch.setattr(codex, "run_codex_resolved", unexpected_launch)
     monkeypatch.setattr(claude, "run_claude_resolved", unexpected_launch)
-    monkeypatch.setattr(run_subcommand, "codex_supported", lambda: True)
+    monkeypatch.setattr(codex, "platform_supported", lambda: True)
 
     def record(agent: Agent) -> AgentPlan:
         calls: list[Invocation] = []
+        macro_fake = MacroFake(_macro_findings(case) if group is GroupId.MACRO else [])
 
         def invoke(call: Invocation) -> InvocationResult:
             calls.append(call)
-            output: dict[str, Any] = {"findings": []}
-            if group is GroupId.MACRO and call.principle is None:
-                output.update(merged=[], discarded=[])
-            return InvocationResult(output, RECORD)
+            if group is GroupId.MACRO:
+                return macro_fake(call)
+            return InvocationResult({"findings": []}, RECORD)
 
         # 両方の実行は同じ初期履歴の写しを読む。
         agent_home = tmp_path / agent.value
@@ -179,6 +193,7 @@ def plans(
         ordered = tuple(sorted(calls, key=lambda call: (call.principle or "", call.prompt)))
         report = json.loads(estimate.out)
         sizes = report.get("prompt_bytes")
-        return AgentPlan(ordered, sum(sizes) if sizes is not None else report["materials_bytes"])
+        estimated_bytes = sum(sizes) if sizes is not None else report["materials_bytes"]
+        return AgentPlan(ordered, estimated_bytes, json.loads(result.out))
 
     return record(Agent.CLAUDE), record(Agent.CODEX)

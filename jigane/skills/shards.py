@@ -6,7 +6,7 @@
 import logging
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import assert_never
@@ -20,8 +20,9 @@ from jigane.judgment_map.changes import (
     OMITTED_TOO_LARGE,
     file_change,
 )
-from jigane.judgment_map.classification import FilePair, is_whole_deletion
+from jigane.judgment_map.classification import FilePair, Segment, is_whole_deletion
 from jigane.judgment_map.configuration import is_excluded, load_config
+from jigane.judgment_map.micro_selection import MicroDiffSelection, select_micro_diff
 from jigane.llm_runs import claude
 from jigane.markdown.fence import fence, one_line
 from jigane.policy_materials.design_doc import shard_materials
@@ -36,6 +37,8 @@ from jigane.reviews.lifecycle import (
     ReviewOrigin,
 )
 from jigane.reviews.stored_pairs import load_pairs
+from jigane.skills.deletion_material import EXCERPT_LIMITS, build_deletion_materials
+from jigane.skills.deletion_references import Excerpt, Side
 
 SHARD_BYTES = 30_000
 # 既定のシャード数の上限。小さな差分はこの数までで収まる
@@ -85,6 +88,8 @@ class Unit:
     text: str
     size: int
     diff_lines: tuple[str, ...] = ()
+    deletion_excerpts: tuple[Excerpt, ...] = ()
+    deletion_side: Side | None = None
 
 
 @dataclass(frozen=True)
@@ -187,6 +192,12 @@ class ShardPlan:
     # 秘密のファイル名に当たるため、単位に入れず送らなかったパス。利用者へ知らせる
     withheld: tuple[str, ...] = ()
     omissions: tuple[str, ...] = ()
+    removal_without_targets: Segment | None = None
+    excluded_pairs: frozenset[FilePair] = frozenset()
+
+    @property
+    def target_paths(self) -> set[str]:
+        return {unit.path for unit in self.units}
 
 
 def _unit(path: str, text: str) -> Unit:
@@ -251,11 +262,47 @@ def _diff_units(
             withheld.append(secret)
             continue
         lines = file_change(base_tree, root, pair, config)
-        if lines[-1] in _OMITTED_MARKERS:
+        reason = lines[-1]
+        if reason in _OMITTED_MARKERS:
             if omissions is not None:
-                omissions.append(f"{one_line(new_path)}: {lines[-1]}")
+                omissions.append(f"{one_line(new_path)}: {reason}")
             continue
         units.append(diff_unit(new_path, tuple(lines)))
+    return units
+
+
+def micro_diff_units(selection: MicroDiffSelection) -> list[Unit]:
+    """共通選定で決まった差分に削除資料を添え、シャードの単位にする。"""
+    material = build_deletion_materials(selection, EXCERPT_LIMITS)
+    units = []
+    for diff in selection.diffs:
+        if is_whole_deletion(diff.pair):
+            continue
+        unit = diff_unit(diff.path, diff.lines)
+        partial = material.get(unit.path)
+        if partial is None or partial.deleted is not None:
+            units.append(unit)
+            continue
+        text = f"{unit.text}\n{partial.text}"
+        units.append(
+            Unit(
+                unit.path,
+                text,
+                len(text.encode("utf-8")),
+                unit.diff_lines,
+                partial.references,
+                Side.NEW,
+            )
+        )
+    units.extend(
+        replace(
+            _unit(deletion.path, deletion.text),
+            deletion_excerpts=(deletion.deleted, *deletion.references),
+            deletion_side=Side.OLD,
+        )
+        for deletion in material.values()
+        if deletion.deleted is not None
+    )
     return units
 
 
@@ -349,14 +396,34 @@ def _design_shards(
 
 
 def build_plan(
-    review: Review, group: GroupId, limit: int = MAX_SHARDS, *, track_omissions: bool = False
+    review: Review,
+    group: GroupId,
+    limit: int = MAX_SHARDS,
+    *,
+    track_omissions: bool = False,
+    include_deletions: bool = False,
 ) -> ShardPlan:
     """群と出所から、計画の種類、単位、シャードを組む。種類ごとの分岐はここだけ。"""
     kind = plan_kind_for(group, review)
     omissions: list[str] = []
-    units, withheld = build_units_and_withheld(
-        review, omissions=omissions if track_omissions else None
-    )
+    removal = None
+    excluded_pairs: frozenset[FilePair] = frozenset()
+    if include_deletions and group is GroupId.MICRO and kind is ShardPlanKind.DIFF:
+        selection = select_micro_diff(
+            review.base_tree_path,
+            Path(review.repository_root),
+            load_pairs(review.id),
+            review.map_kind.segments,
+        )
+        units = micro_diff_units(selection)
+        withheld = selection.withheld
+        omissions.extend(selection.omissions)
+        removal = selection.removal_without_targets
+        excluded_pairs = frozenset(selection.pairs) - {diff.pair for diff in selection.diffs}
+    else:
+        units, withheld = build_units_and_withheld(
+            review, omissions=omissions if track_omissions else None
+        )
     match kind:
         case ShardPlanKind.DIFF:
             return ShardPlan(
@@ -365,6 +432,8 @@ def build_plan(
                 tuple(assign_shards(units, DiffShard, limit)),
                 withheld=withheld,
                 omissions=tuple(omissions),
+                removal_without_targets=removal,
+                excluded_pairs=excluded_pairs,
             )
         case ShardPlanKind.FILES:
             return ShardPlan(

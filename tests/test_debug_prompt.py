@@ -2,15 +2,18 @@ import json
 import subprocess
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
+from agent_parity_fixtures import MCP_NAMES, _create_review, _mcp_args
 from fakes import MacroFake, MicroFake
 
 from jigane.commands import main
 from jigane.commands.exit_codes import EXIT_OK, EXIT_USAGE
 from jigane.commands.subcommands import run as run_subcommand
-from jigane.groups.definitions import GroupId
-from jigane.llm_runs import codex
+from jigane.groups.definitions import PRINCIPLE_RUNS, GroupId
+from jigane.groups.policy_runs import PolicyRole
+from jigane.llm_runs import claude, codex
 from jigane.reviews.catalog import load_review
 from jigane.reviews.lifecycle import create_feature_review
 from jigane.reviews.resolution import resolve_review
@@ -18,6 +21,8 @@ from jigane.skills import adversarial, policy_principles
 from jigane.skills.assembly import AssemblyInput
 from jigane.skills.estimator import estimate_of
 from jigane.skills.launch_prompts import LaunchInput, LaunchRole
+from jigane.storage.agent_selection import Agent, save_agent
+from jigane.storage.store import data_home
 
 JSON_KEYS = ["prompts", "next"]
 ENTRY_KEYS = ["role", "text", "bytes"]
@@ -99,7 +104,7 @@ def codex_macro(monkeypatch: pytest.MonkeyPatch) -> MacroFake:
     fake = MacroFake([])
 
     monkeypatch.setattr(codex, "run", fake)
-    monkeypatch.setattr(run_subcommand, "codex_supported", lambda: True)
+    monkeypatch.setattr(codex, "platform_supported", lambda: True)
     assert main(["select-agent", "codex"]) == EXIT_OK
     return fake
 
@@ -124,7 +129,9 @@ def test_macro_p1_sends_the_value_set_definition_and_comparison_locations(
     assert "5 (src/defs.py:3 所属, src/use.py:2 等値, src/use.py:3 所属 ほか 2 件)" in row
 
     assert main(["select-agent", "claude"]) == EXIT_OK
-    assert run_json(capsys, value_set_review, "macro")["prompts"] == prompts
+    claude_prompts = run_json(capsys, value_set_review, "macro")["prompts"]
+    [p4] = [entry for entry in claude_prompts if "- P4 関心の分離" in entry["text"]]
+    assert [entry for entry in claude_prompts if entry != p4] == prompts
 
 
 def test_codex_run_uses_the_full_p1_prompt_from_debug_prompt(
@@ -151,6 +158,93 @@ def test_codex_run_uses_the_full_p1_prompt_from_debug_prompt(
         == EXIT_OK
     )
     assert [call.prompt for call in codex_macro.calls if call.principle == "P1"] == [p1["text"]]
+
+
+def assert_launch_models(
+    calls: list[claude.Invocation], estimate: dict[str, Any], agent: Agent
+) -> None:
+    if agent is Agent.CODEX:
+        expected = {
+            (launch["principle"], launch["model"], launch["effort"])
+            for launch in estimate["launches"]
+        }
+        actual = [(call.principle, codex._invocation_model(call)) for call in calls]
+        assert {(number, model.name, model.effort) for number, model in actual} == expected
+    else:
+        for call in calls:
+            expected_model = (
+                PRINCIPLE_RUNS[call.principle].model if call.principle else estimate["model"]
+            )
+            assert call.model == expected_model
+
+
+@pytest.mark.parametrize("agent", list(Agent))
+@pytest.mark.parametrize("entry", ["run", "debug run"])
+@pytest.mark.parametrize("case", ["diagram", "design", "micro", "security"])
+def test_preview_matches_initial_launches(
+    agent: Agent,
+    entry: str,
+    case: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    group = GroupId.MACRO if case in {"diagram", "design"} else GroupId(case)
+    root = tmp_path / "repo"
+    review = _create_review(root, case, group)
+    monkeypatch.chdir(root)
+    save_agent(agent)
+    args = [str(review.id), group.value]
+    if group is GroupId.SECURITY:
+        args += _mcp_args(root, data_home(), monkeypatch)
+
+    fake = MacroFake([], output=None if group is GroupId.MACRO else {"findings": []})
+    prepare = Mock(wraps=run_subcommand.prepare_run)
+    login = Mock()
+    monkeypatch.setattr(run_subcommand, "prepare_run", prepare)
+    monkeypatch.setattr(codex, "platform_supported", lambda: True)
+    monkeypatch.setattr(codex, "check_chatgpt_login", login)
+    monkeypatch.setattr(codex, "run", fake)
+    monkeypatch.setattr(claude, "run", fake)
+    preview = run_json(capsys, *args, "--page-size", "20")
+    assert preview["next"] is None
+    prepare.assert_called_once()
+    login.assert_not_called()
+    assert fake.calls == []
+
+    assert main(["estimate", *args, "--json"]) == EXIT_OK
+    estimate = json.loads(capsys.readouterr().out)
+    limit = str(estimate["expected"]["total_usd"])
+    options = [] if entry == "run" else ["--yes", "--max-usd", limit]
+    assert (
+        main(
+            [*entry.split(), *args, *options, "--json"],
+            is_terminal=lambda: True,
+            read_answer=lambda _: "y",
+        )
+        == EXIT_OK
+    )
+    assert prepare.call_count == 2
+    assert fake.calls
+    assert_launch_models(fake.calls, estimate, agent)
+
+    selected = MCP_NAMES if group is GroupId.SECURITY else ()
+    reference_mcp = selected if agent is Agent.CODEX else ()
+    native_mcp = selected if agent is Agent.CLAUDE else ()
+    policy_role = PolicyRole(case) if group is GroupId.MACRO else None
+    discovery_group = None if group is GroupId.MACRO else group
+    actual = []
+    for call in fake.calls:
+        assert call.mcp_server_names == native_mcp
+        assert tuple(server.name for server in call.reference_mcp) == reference_mcp
+        assert call.policy_role == (PolicyRole.PRINCIPLE if call.principle else policy_role)
+        assert call.discovery_group == discovery_group
+        role = LaunchRole.PRINCIPLE if call.principle else LaunchRole.DISCOVERY
+        text = (codex.MCP_REVIEW_BOUNDARY if reference_mcp else "") + call.prompt
+        actual.append((role, text, len(text.encode("utf-8"))))
+    assert sorted(actual) == sorted(
+        (item["role"], item["text"], item["bytes"]) for item in preview["prompts"]
+    )
 
 
 @pytest.mark.usefixtures("project", "all_principle_shapes")

@@ -42,8 +42,7 @@ def run_security(
 ) -> SecurityRun:
     """mcp はエージェントに渡す設定の選択。空なら MCP を使わない。"""
     mcp.require_outside(Path(assembly.review.repository_root))
-    if mcp.reference_servers:
-        settings = replace(settings, reference_mcp=mcp.reference_servers)
+    settings = replace(settings, reference_mcp=mcp.reference_servers)
     spec = sharded.ShardedGroup(
         group=GROUP,
         spec=DISCOVERY,

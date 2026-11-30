@@ -4,22 +4,17 @@ import json
 import os
 import re
 import subprocess
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields, replace
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
 from decimal import Decimal
-from fnmatch import fnmatchcase
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
 
-from jigane.git.process import (
-    CLAUDE_BINARY_ENVIRONMENT,
-    CommandError,
-    is_windows,
-    launch_failure,
-    run_claude_resolved,
-)
+from jigane.git import process, protected_paths
+from jigane.git.process import CommandError, is_windows, launch_failure
 from jigane.groups.definitions import Effort
 from jigane.llm_runs import claude_mcp
 from jigane.llm_runs import invocation as invocation_types
@@ -52,6 +47,9 @@ ClaudeInvocationError = invocation_types.InvocationError
 InvocationResult = invocation_types.InvocationResult
 Invoke = invocation_types.Invoke
 LaunchBudget = invocation_types.LaunchBudget
+SECRET_FILE_PATTERNS = protected_paths.SECRET_FILE_PATTERNS
+is_secret_file = protected_paths.is_secret_file
+protected_read_path = protected_paths.protected_read_path
 
 
 @dataclass(frozen=True)
@@ -78,6 +76,7 @@ class StoredInvocationRecord:
     usage_incomplete: bool = False
     response_model: str | None = None
     mcp_read_servers: tuple[str, ...] | None = None
+    mcp_started_servers: tuple[str, ...] | None = None
 
     def usage_fields(self) -> dict[str, Any]:
         """額を除く欄。額と出所は cost_as_record が書く。"""
@@ -94,10 +93,11 @@ class StoredInvocationRecord:
             del usage["response_model"]
         if not self.usage_incomplete:
             del usage["usage_incomplete"]
-        if self.mcp_read_servers is None:
-            del usage["mcp_read_servers"]
-        else:
-            usage["mcp_read_servers"] = list(self.mcp_read_servers)
+        for key in ("mcp_read_servers", "mcp_started_servers"):
+            if usage[key] is None:
+                del usage[key]
+            else:
+                usage[key] = list(usage[key])
         return usage
 
     def as_row(self) -> dict[str, Any]:
@@ -113,13 +113,15 @@ class StoredInvocationRecord:
         names = {item.name for item in fields(cls)} - {"cost"}
         # 欠けた行は KeyError、読めない時刻は ValueError（文字列でなければ TypeError）で止まる
         datetime.fromisoformat(row["started_at"])
-        reads = row.get("mcp_read_servers")
         return cls(
             **{
                 "max_budget_usd": None,
                 "model": None,
                 **{key: row[key] for key in names if key in row},
-                "mcp_read_servers": tuple(reads) if isinstance(reads, list) else None,
+                **{
+                    key: tuple(values) if isinstance(values := row.get(key), list) else None
+                    for key in ("mcp_read_servers", "mcp_started_servers")
+                },
             },
             cost=cost_from_record(dict(row)),
         )
@@ -172,8 +174,6 @@ class RunBudget:
     # と単価で起動の費用を見積もる。方針の図の形は応答 1 回分、実装とセキュリティは最後の一往復分。
     # None の組は入力だけの見積もりのまま
     output_allowance_tokens: int | None = None
-    # 差分の検証に縮約資料を使う移行中の設定。macro の本文と費用判定はこの値によらない
-    compact_materials: bool = False
     reference: "RunBudget | None" = None
     # 既存の分割計画は金額が同じ予算を同一視する。明示の有無は単価差の補正にだけ使う
     explicit_limit: bool = dataclass_field(default=False, compare=False)
@@ -266,6 +266,9 @@ class RunSettings:
     allow_tools: bool = True
     reference_mcp: tuple[StdioServer, ...] = ()
     denied_read_paths: frozenset[str] = frozenset()
+    native_tools: bool = True
+    # モデルの読み取り許可とは別に、jigane の根拠照合を提示済み資料に限定する。
+    static_verification: bool = False
 
     def invocation(  # noqa: PLR0913 同じ起動用の本文バイト数を再利用する
         self,
@@ -287,14 +290,18 @@ class RunSettings:
             working_directory=working_directory,
             budget=self._launch_budget(prompt, prompt_bytes),
             model=self.budget.model,
-            tools=enabled_tools,
+            tools=enabled_tools if self.native_tools else (),
             effort=self.effort,
             mcp_configs=mcp_configs,
             allowed_mcp_tools=allowed_mcp_tools,
             max_turns=self.max_turns,
             reference_mcp=self.reference_mcp,
             mcp_server_names=mcp_server_names,
-            denied_read_paths=self.denied_read_paths if enabled_tools else frozenset(),
+            read_scope=(
+                invocation_types.ReadScope(working_directory, self.denied_read_paths)
+                if "Read" in enabled_tools
+                else None
+            ),
         )
 
     def _launch_budget(self, prompt: str, prompt_bytes: int | None) -> LaunchBudget:
@@ -408,6 +415,84 @@ def reviewer_environment(
 MCP_RESOURCE_TOOLS = claude_mcp.MCP_RESOURCE_TOOLS
 
 
+CLAUDE_BINARY_ENVIRONMENT = process.REVIEW_EXECUTABLE_ENVIRONMENT
+CLAUDE_NATIVE_INSTALL_URL = "https://code.claude.com/docs/en/setup#install-on-native-windows"
+
+
+# claude-haiku-5-5 を知らない版は費用を誤って見積もり、上限で止まる。2.1.308 で正しいことを確かめた
+MINIMUM_CLAUDE_VERSION = (2, 1, 308)
+_CLAUDE_VERSION = re.compile(r"\s*(\d+)\.(\d+)\.(\d+)")
+_CLAUDE_VERSION_TIMEOUT_SECONDS = 60
+# 版を確かめ終えた claude の絶対パス。確かめは実体ごとにプロセスで一度だけ行う
+_checked_claude_binaries: set[str] = set()
+_checked_claude_lock = threading.Lock()
+
+
+def run_claude_resolved(
+    args: list[str],
+    **kwargs: Any,  # noqa: ANN401 subprocess.run の引数を、呼び出し側が選んだまま渡す
+) -> subprocess.CompletedProcess[str]:
+    """版を照会し、同じ Claude Code の実行ファイルでレビューを起動する。
+
+    claude の実体を一度だけ解き、その実体の版を確かめてから、同じ実体で起動する。
+    外からの呼び出しは ast-grep の規則が落とす。
+    """
+    launched = _resolve_claude(args, kwargs.get("env"))
+    with _checked_claude_lock:
+        if launched[0] not in _checked_claude_binaries:
+            _require_claude_version(launched[0], kwargs)
+            _checked_claude_binaries.add(launched[0])
+    return process._run_resolved(launched, **kwargs)  # noqa: SLF001 起動口を静的に検査する
+
+
+def _resolve_claude(args: list[str], env: dict[str, str] | None) -> list[str]:
+    """先頭を claude の実体の絶対パスにした argv。版の確かめと起動に同じ実体を使うため。"""
+    # 引数ごと解く。cmd.exe を通る実体の断りは引数を見るため、版の確かめより先に効かせる
+    remedy = (
+        "Claude Code の公式のインストーラで claude.exe を入れ直してください"
+        f"（手順: {CLAUDE_NATIVE_INSTALL_URL}）"
+    )
+    resolved = process.resolve_command(args, env, unsafe_script_remedy=remedy)
+    if process.is_windows():
+        return resolved
+    # リンクの先ではなく、PATH で見つけた名前のまま起動する
+    return [str(Path(resolved[0]).absolute()), *resolved[1:]]
+
+
+def _require_claude_version(binary: str, kwargs: dict[str, Any]) -> None:
+    """古い、または版を読み取れない claude を起動させない。版の文字列は claude の自己申告。"""
+    command = [binary, "--version"]
+    try:
+        completed = process._run_resolved(  # noqa: SLF001 版の照会も同じ起動口を使う
+            command,
+            cwd=kwargs.get("cwd"),
+            env=kwargs.get("env"),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=_CLAUDE_VERSION_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        completed = None
+    match = None if completed is None else _CLAUDE_VERSION.match(completed.stdout or "")
+    if completed is None or completed.returncode != 0 or match is None:
+        shown = "応答がありません" if completed is None else (completed.stdout or completed.stderr)
+        raise CommandError(
+            command,
+            f"Claude Code の版を読み取れないため起動しません（{shown.strip()[-200:]}）。"
+            "`claude --version` が版を返すことを確かめ、2.1.308 以降を入れてください",
+        )
+    version = tuple(int(part) for part in match.groups())
+    if version < MINIMUM_CLAUDE_VERSION:
+        shown = ".".join(str(part) for part in version)
+        raise CommandError(
+            command,
+            f"Claude Code {shown} は jigane の使うモデルの費用を誤って見積もることがあるため、"
+            "起動しません。2.1.308 以降へ上げてください",
+        )
+
+
 def claude_binary() -> str:
     """起動する claude の実行ファイル。JIGANE_CLAUDE_BINARY を読む唯一の口。
 
@@ -428,44 +513,12 @@ def claude_binary() -> str:
     return replaced
 
 
-# 秘密のファイル名の唯一の一覧。claude の Read の拒否、反証役が示した位置の抜粋、
-# レビューの対象の単位が引く。一覧に無い名前の秘密は拒めない
-SECRET_FILE_PATTERNS = (
-    ".env",
-    ".env.*",
-    "*.pem",
-    "*.key",
-    "id_rsa",
-    "id_ed25519",
-    ".npmrc",
-    ".pypirc",
-    ".netrc",
-    "*.p12",
-    "credentials.json",
-    "id_ecdsa",
-    "id_dsa",
-    "*.pfx",
-    "*.jks",
-    "*.keystore",
-    ".git-credentials",
-    ".htpasswd",
-    "*.tfvars",
-    "terraform.tfstate",
-    ".dockerconfigjson",
-)
-
-
-def is_secret_file(path: str) -> bool:
-    """パスの末尾の名前が SECRET_FILE_PATTERNS に当たるか。Read の拒否と同じ名前の見方。"""
-    # 大文字小文字を区別しない FS では `.ENV` も同じファイルになるため、小文字にそろえる
-    name = PurePosixPath(path.replace("\\", "/")).name.lower()
-    return any(fnmatchcase(name, pattern.lower()) for pattern in SECRET_FILE_PATTERNS)
-
-
 def secret_read_denials() -> list[str]:
     """作業ディレクトリの直下と任意の深さの両方で、秘密のファイルの Read を拒む規則。"""
     return [
-        f"Read({prefix}{pattern})" for pattern in SECRET_FILE_PATTERNS for prefix in ("./", "**/")
+        f"Read({prefix}{pattern})"
+        for pattern in (*SECRET_FILE_PATTERNS, ".git", ".git/**", ".claude/worktrees/**")
+        for prefix in ("./", "**/")
     ]
 
 
@@ -484,11 +537,9 @@ def _absolute_read_denial(path: PurePath) -> str:
 
 def build_command(invocation: Invocation) -> list[str]:
     denials = secret_read_denials()
-    if invocation.denied_read_paths:
-        root = invocation.working_directory.resolve()
-        denials.extend(
-            _absolute_read_denial(root / path) for path in sorted(invocation.denied_read_paths)
-        )
+    if (scope := invocation.read_scope) is not None and scope.excluded_paths:
+        root = scope.root.resolve()
+        denials.extend(_absolute_read_denial(root / path) for path in sorted(scope.excluded_paths))
     # プロンプトは引数に入れない。標準入力で渡す（run を参照）
     command = [
         claude_binary(),
@@ -660,7 +711,7 @@ def _is_error_kind(subtype: object, text: str) -> FailureKind:
 
 def _mcp_payload(
     completed: subprocess.CompletedProcess[str], invocation: Invocation, started_at: str
-) -> tuple[dict[str, Any], tuple[str, ...]]:
+) -> tuple[dict[str, Any], claude_mcp.McpOutput]:
     observed = claude_mcp.inspect_output(
         completed.stdout, _MAX_OUTPUT_NESTING, invocation.mcp_server_names
     )
@@ -673,7 +724,7 @@ def _mcp_payload(
             FailureKind.BAD_OUTPUT,
         )
     elif payload is not None and completed.returncode == 0 and not payload.get("is_error"):
-        return {**payload, "terminal_reason": None}, observed.read_servers
+        return {**payload, "terminal_reason": None}, observed
     else:
         result = payload or {}
         status = result.get("api_error_status")
@@ -688,7 +739,11 @@ def _mcp_payload(
     raise ClaudeInvocationError(
         message,
         replace(
-            record, is_error=True, terminal_reason=None, mcp_read_servers=observed.read_servers
+            record,
+            is_error=True,
+            terminal_reason=None,
+            mcp_started_servers=observed.started_servers,
+            mcp_read_servers=observed.read_servers,
         ),
         kind,
     )
@@ -772,10 +827,14 @@ def run(
     except subprocess.TimeoutExpired as error:
         failed = failure_record(None, invocation.budget.limit_usd, started_at, invocation.model)
         if with_mcp:
-            reads = claude_mcp.reads_before_timeout(
+            observed = claude_mcp.inspect_before_timeout(
                 error.stdout, _MAX_OUTPUT_NESTING, invocation.mcp_server_names
             )
-            failed = replace(failed, mcp_read_servers=reads)
+            failed = replace(
+                failed,
+                mcp_started_servers=observed.started_servers,
+                mcp_read_servers=observed.read_servers,
+            )
         raise ClaudeInvocationError(
             f"claude が {timeout_seconds} 秒でタイムアウトしました",
             failed,
@@ -788,13 +847,17 @@ def run(
             "Claude Code の MCP 実行の出力が UTF-8 ではありません",
             replace(
                 failure_record(None, invocation.budget.limit_usd, started_at, invocation.model),
+                mcp_started_servers=(),
                 mcp_read_servers=(),
             ),
             FailureKind.BAD_OUTPUT,
         ) from None
     read_servers = None
+    started_servers = None
     if with_mcp:
-        payload, read_servers = _mcp_payload(completed, invocation, started_at)
+        payload, observed = _mcp_payload(completed, invocation, started_at)
+        read_servers = observed.read_servers
+        started_servers = observed.started_servers
     else:
         payload = _json_payload(completed, invocation, started_at)
     record = parse_record(payload, invocation.budget.limit_usd, started_at, invocation.model)
@@ -813,13 +876,14 @@ def run(
             "structured_output がありません",
             replace(
                 failure_record(payload, invocation.budget.limit_usd, started_at, invocation.model),
+                mcp_started_servers=started_servers,
                 mcp_read_servers=read_servers,
             ),
             FailureKind.BAD_OUTPUT,
         )
     return InvocationResult(
         structured_output=structured_output,
-        record=replace(record, mcp_read_servers=read_servers),
+        record=replace(record, mcp_started_servers=started_servers, mcp_read_servers=read_servers),
     )
 
 

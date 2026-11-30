@@ -2,6 +2,7 @@
 
 import json
 import math
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,7 @@ from jigane.commands import failures, main
 from jigane.commands.exit_codes import EXIT_OK
 from jigane.groups.definitions import MACRO, MICRO, SECURITY, GroupId
 from jigane.groups.policy_runs import PolicyShape
-from jigane.llm_runs import claude, pricing
+from jigane.llm_runs import claude, codex, pricing
 from jigane.llm_runs.defaults import resolve_run_defaults
 from jigane.reviews.lifecycle import create_feature_review
 from jigane.skills import discovery_errors, input_budget, macro, macro_principles_run
@@ -40,7 +41,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def diagram_defaults() -> claude.RunBudget:
-    return resolve_run_defaults(MACRO, PolicyShape.DIAGRAM, None).budget
+    return resolve_run_defaults(MACRO, PolicyShape.DIAGRAM).budget
 
 
 def stops(budget: claude.RunBudget, prompt_bytes: int) -> bool:
@@ -107,7 +108,7 @@ def test_unlisted_model_gets_the_highest_price_and_is_marked() -> None:
 
 def test_implementation_and_security_judgement_follows_the_billing() -> None:
     for group in (MICRO, SECURITY):
-        budget = resolve_run_defaults(group, None, None).budget
+        budget = resolve_run_defaults(group, None).budget
         assert budget.output_allowance_tokens == 4_000
         assert budget.prompt_tokens(900) == 400
         # 1,000,000 トークンの書き込み 4.00 USD に、4,000 トークンの出力 0.04 USD を足す
@@ -119,7 +120,7 @@ def test_implementation_and_security_judgement_follows_the_billing() -> None:
 
 
 def test_design_shape_counts_the_output_allowance() -> None:
-    budget = resolve_run_defaults(MACRO, PolicyShape.DESIGN, None).budget
+    budget = resolve_run_defaults(MACRO, PolicyShape.DESIGN).budget
     assert budget.output_allowance_tokens == 20_000
     assert budget.prompt_tokens(900) == 400
     assert budget.launch_cost(400) == pricing.billed_launch_cost(SONNET, 400, 20_000)
@@ -127,12 +128,10 @@ def test_design_shape_counts_the_output_allowance() -> None:
     assert not budget.input_stops_run(62_493)
 
 
-def test_model_and_limit_flags_keep_the_output_allowance() -> None:
-    budget = resolve_run_defaults(
-        MACRO, PolicyShape.DIAGRAM, None, model="claude-opus-5-5", max_budget_usd=1.0
-    ).budget
+def test_explicit_limit_keeps_the_output_allowance() -> None:
+    budget = resolve_run_defaults(MACRO, PolicyShape.DIAGRAM, max_budget_usd=1.0).budget
     assert budget.output_allowance_tokens == 3000
-    assert budget.model == "claude-opus-5-5"
+    assert budget.model == SONNET
     assert budget.for_principle("P3").output_allowance_tokens == 30_000
     assert budget.for_principle("P3").max_budget_usd == 1.0
     assert (
@@ -204,15 +203,14 @@ def test_all_launches_skipped_spends_nothing_and_guides_to_reduce_input(project:
 
 
 def test_unlisted_model_principle_launch_is_skipped_even_for_a_tiny_prompt() -> None:
-    defaults = resolve_run_defaults(MACRO, PolicyShape.DIAGRAM, None, model="unlisted")
-    principle = defaults.budget.for_principle("P1")
+    principle = replace(diagram_defaults().for_principle("P1"), model="unlisted")
     assert principle.model == "unlisted"
     # 出力の見込みだけで 30,000 × 50 USD / 100 万 = 1.5 USD となり、上限 0.04 USD を超える
     assert stops(principle, 1)
 
 
 def test_unlisted_model_diagram_launch_switches_at_10500_tokens() -> None:
-    budget = resolve_run_defaults(MACRO, PolicyShape.DIAGRAM, None, model="unlisted").budget
+    budget = replace(diagram_defaults(), model="unlisted")
     below = bytes_for_tokens(10_499)
     at_limit = bytes_for_tokens(10_500)
     assert (below, at_limit) == (23_622, 23_625)
@@ -236,7 +234,7 @@ def sharded_estimate(
 
 @pytest.mark.parametrize("group", [MICRO, SECURITY])
 def test_sharded_estimate_amount_equals_the_launch_cost_used_to_decide(group: GroupId) -> None:
-    budget = resolve_run_defaults(group, None, None).budget
+    budget = resolve_run_defaults(group, None).budget
     cls = ImplementationEstimate if group is MICRO else SecurityEstimate
     sizes = (90_000, 450_000)
     cost = sharded_estimate(cls, sizes).input_cost(budget)
@@ -259,7 +257,7 @@ def test_sharded_estimate_amount_equals_the_launch_cost_used_to_decide(group: Gr
 def test_sharded_discovery_tokens_use_the_billed_formula_without_a_budget(project: Path) -> None:
     review = create_feature_review(project, ["src"], "p")
     assembly = AssemblyInput.load(review)
-    for budget in (None, resolve_run_defaults(MICRO, None, None).budget):
+    for budget in (None, resolve_run_defaults(MICRO, None).budget):
         estimate = estimate_sharded(ImplementationEstimate, assembly, MICRO, "", budget=budget)
         assert estimate.discovery_input_tokens == pricing.billed_input_tokens(
             sum(estimate.shard_bytes)
@@ -267,7 +265,7 @@ def test_sharded_discovery_tokens_use_the_billed_formula_without_a_budget(projec
 
 
 def design_budget() -> claude.RunBudget:
-    return resolve_run_defaults(MACRO, PolicyShape.DESIGN, None).budget
+    return resolve_run_defaults(MACRO, PolicyShape.DESIGN).budget
 
 
 def test_design_estimate_amount_equals_the_launch_cost_used_to_decide() -> None:
@@ -302,3 +300,20 @@ def test_design_shape_check_counts_the_output_allowance() -> None:
     assert pricing.input_cost_usd(SONNET, tokens).usd < budget.max_budget_usd
     assert budget.launch_cost(tokens).usd >= budget.max_budget_usd
     assert stops(budget, bytes_for_tokens(tokens))
+
+
+@pytest.mark.parametrize(("cap", "stopped"), [(None, False), (0.55, True)])
+def test_codex_design_does_not_adjust_an_explicit_cap_equal_to_the_default(
+    cap: float | None, *, stopped: bool
+) -> None:
+    shape = PolicyShape.DESIGN
+    budget = resolve_run_defaults(MACRO, shape, max_budget_usd=cap).budget
+    settings = claude.RunSettings(
+        codex.review_budget(budget), None, FakeInvoke(), has_spending_limit=False
+    )
+    # Sol の見込みは 70,000 × 0.005 + 20,000 × 0.01 USD / 1,000 で 0.55 USD。
+    prompt = "a" * bytes_for_tokens(70_000)
+    check = input_budget.check_input_budget(prompt, settings, shape=shape)
+    assert (check.stop is not None) == stopped
+    if check.stop is not None:
+        assert check.stop.estimated_usd == check.stop.limit_usd == 0.55

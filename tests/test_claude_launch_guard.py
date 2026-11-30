@@ -10,11 +10,11 @@ import pytest
 from jigane.git import process
 from jigane.git.process import (
     CommandError,
-    run_claude_resolved,
     run_command,
     run_resolved,
 )
-from jigane.llm_runs.claude import claude_binary
+from jigane.llm_runs import claude
+from jigane.llm_runs.claude import claude_binary, run_claude_resolved
 
 # 列の先頭に "claude" の文字列を書くと ast-grep の規則が落とす。試験では名前を経由する
 CLAUDE = "claude"
@@ -50,7 +50,7 @@ def launched(monkeypatch: pytest.MonkeyPatch) -> Launched:
 def test_run_command_refuses_claude_by_any_spelling(launched: Launched, executable: str) -> None:
     with pytest.raises(CommandError) as raised:
         run_command([executable, "-p"])
-    assert "jigane.llm_runs から起動する" in raised.value.stderr
+    assert "一覧" in raised.value.stderr
     assert launched.commands == []
 
 
@@ -128,7 +128,7 @@ def test_llm_runs_entrance_launches_claude(
         (tmp_path / name).write_text("", encoding="utf-8")
         (tmp_path / name).chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path))
-    monkeypatch.setattr(process, "_checked_claude_binaries", set())
+    monkeypatch.setattr(claude, "_checked_claude_binaries", set())
     launched.version = "2.1.308 (Claude Code)"
     result = run_claude_resolved([CLAUDE, "-p"])
     assert result.stdout == "ok"

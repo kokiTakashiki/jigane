@@ -5,11 +5,10 @@ import json
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, assert_never
 
-from jigane.commands.budget_argument import add_max_budget_argument, principle_numbers_by
+from jigane.commands.budget_argument import add_max_budget_argument
 from jigane.commands.consent import LaunchPlan, launch_plan, require_consent
 from jigane.commands.context import Context
 from jigane.commands.exit_codes import EXIT_INCOMPLETE_COVERAGE, EXIT_OK
@@ -34,7 +33,6 @@ from jigane.findings.records import (
 from jigane.git.process import is_windows
 from jigane.groups.definitions import (
     GROUP_BY_ID,
-    GROUPS,
     MACRO,
     MICRO,
     Effort,
@@ -42,9 +40,10 @@ from jigane.groups.definitions import (
     RunShape,
 )
 from jigane.groups.policy_runs import PolicyShape, role_of
-from jigane.llm_runs import claude, codex, failure_views, launch_failure
+from jigane.llm_runs import claude, failure_views, launch_failure
 from jigane.llm_runs.adapter import adapter_for
-from jigane.llm_runs.defaults import RunDefaults, resolve_run_defaults
+from jigane.llm_runs.defaults import RunDefaults, discovery_budget, resolve_run_defaults
+from jigane.llm_runs.invocation import FailureKind, Invoke
 from jigane.reviews.catalog import load_review
 from jigane.reviews.lifecycle import Review
 from jigane.reviews.resolution import resolve_review
@@ -60,32 +59,11 @@ from jigane.skills import (
 )
 from jigane.skills.assembly import AssemblyInput, HistorySource
 from jigane.skills.estimator import estimate_of
-from jigane.skills.group_expectation import codex_login_expectation, read_expectation
-from jigane.skills.launch_prompts import LaunchInput, launch_prompts
+from jigane.skills.group_expectation import MeteredLaunches, plan_estimate
+from jigane.skills.launch_prompts import LaunchInput
 from jigane.skills.mcp import McpSelection
 from jigane.skills.review_docs import read_docs_for_review
-from jigane.storage.agent_selection import Agent, codex_supported
-
-
-def _model_defaults_text() -> str:
-    return "、".join(f"{group.label}は {group.model}" for group in GROUPS)
-
-
-def _principle_models_text() -> str:
-    return "、".join(
-        f"{numbers} が {model}" for model, numbers in principle_numbers_by("model").items()
-    )
-
-
-def _effort_defaults_text() -> str:
-    # 表で effort が None の群は --effort を渡さない
-    efforts = {
-        group: resolve_run_defaults(group.identifier, None, None).effort for group in GROUPS
-    }
-    return "、".join(
-        f"{group.label}は {effort}" if effort else f"{group.label}は渡さない"
-        for group, effort in efforts.items()
-    )
+from jigane.storage.agent_selection import Agent
 
 
 def register(subparsers: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
@@ -100,27 +78,6 @@ def register(subparsers: "argparse._SubParsersAction[argparse.ArgumentParser]") 
     )
     run.add_argument("review")
     add_group_argument(run)
-    run.add_argument(
-        "--model",
-        default=None,
-        help=(
-            "その回の全ての役のモデルです。"
-            f"省略すると群の既定（{_model_defaults_text()}）を使います。"
-            f"方針の図の形の原則の起動は既定で {_principle_models_text()} です。"
-            "`--model` を渡すと図と原則のすべての起動がそのモデルで走り、"
-            "上限はそのままなので、原則の起動が上限で見送られることがあります"
-        ),
-    )
-    run.add_argument(
-        "--effort",
-        type=Effort,
-        choices=list(Effort),
-        default=None,
-        help=(
-            "Claude Code CLI の --effort です。"
-            f"省略すると群の既定（{_effort_defaults_text()}）を使います"
-        ),
-    )
     add_max_budget_argument(run)
     add_mcps_argument(run)
     run.add_argument("--json", action="store_true")
@@ -198,7 +155,7 @@ def _total_cost_line(totals: dict[str, Any], run: pipeline.GroupRun) -> str:
 
 def _finding_count_lines(count: int, run: pipeline.GroupRun, *lines: str) -> tuple[str, ...]:
     if count == 0 and any(
-        failure.kind is claude.FailureKind.SHORT_EMPTY_OUTPUT for failure in run.current_failures
+        failure.kind is FailureKind.SHORT_EMPTY_OUTPUT for failure in run.current_failures
     ):
         return ()
     return lines
@@ -395,19 +352,11 @@ def policy_shape_of(group: GroupId, review: Review) -> PolicyShape | None:
     return macro.policy_shape(review) if group == MACRO else None
 
 
-def run_settings(
-    group: GroupId, invoke: claude.Invoke, defaults: RunDefaults
-) -> claude.RunSettings:
+def run_settings(group: GroupId, invoke: Invoke, defaults: RunDefaults) -> claude.RunSettings:
     """決めた既定（resolve_run_defaults。引数の上限を含む）と群の既定の形で組む。"""
     shape = group_defaults(group)
     return claude.RunSettings(
-        budget=claude.RunBudget(
-            defaults.budget.model,
-            defaults.budget.max_budget_usd,
-            shape.reserve_margin,
-            defaults.budget.principles,
-            defaults.budget.output_allowance_tokens,
-        ),
+        budget=defaults.budget,
         effort=defaults.effort,
         invoke=invoke,
         max_turns=shape.max_turns,
@@ -507,36 +456,27 @@ def plan_of(
     agent: Agent = Agent.CLAUDE,
 ) -> LaunchPlan:
     """同意の問いも回の記録の刻印も、ここで組んだ計画の群の見込みを使う。"""
-    launch_input = LaunchInput(assembly, group, mcp, settings.budget)
+    adapter = adapter_for(agent)
+    launch_input = LaunchInput(
+        assembly,
+        group,
+        mcp,
+        discovery_budget(group, settings.budget, has_spending_limit=settings.has_spending_limit),
+        adapter.principle_numbers(),
+    )
     estimate = estimate_of(launch_input)
-    discovery_calls = None
-    codex_principles: tuple[str, ...] = ()
-    mcp_count = len(mcp.servers)
-    if agent is Agent.CODEX:
-        prompts = launch_prompts(launch_input)
-        discovery_calls = len(prompts)
-        codex_principles = tuple(
-            launch.principle for launch in prompts if launch.principle is not None
-        )
-        expectation = codex_login_expectation(
-            prompts, has_verifier=estimate.has_verifier, mcp_count=mcp_count
-        )
-    else:
-        expectation = read_expectation(
-            estimate,
-            settings.budget,
-            Path(assembly.review.repository_root),
-            group,
-            mcp_count=mcp_count,
-        )
+    planned = plan_estimate(launch_input, estimate, settings.budget, adapter, agent=agent)
+    launches = planned.launches if isinstance(planned, MeteredLaunches) else None
     plan = launch_plan(
         estimate,
-        expectation,
+        planned.expectation if isinstance(planned, MeteredLaunches) else planned,
         group,
         settings,
         mcp,
-        discovery_calls=discovery_calls,
-        codex_principles=codex_principles,
+        discovery_calls=None if launches is None else len(launches),
+        planned_principles=tuple(
+            prompt.principle for prompt, _ in (launches or ()) if prompt.principle is not None
+        ),
     )
     return replace(plan, agent=agent)
 
@@ -550,7 +490,7 @@ def run_group(
     """同意の後の処理。記録を取って群を走らせ、結果を返す。出力は呼ぶ側が行う。
 
     plan は同意の問いで見せた計画。群も見込みも MCP の選択もここから取り、
-    Claude Code の回の記録の刻印も plan.expectation から作る。
+    回の記録の刻印も plan の見込みとエージェントから作る。
     plan は plan_of が settings から組むので、effort と予算は settings と同じ値を持つ。
 
     同意は呼ぶ側が取る。公開の CLI（handle）は端末の確認を済ませてから呼び、開発の道具は
@@ -560,13 +500,25 @@ def run_group(
     group = plan.group
     history = HistoryNotice.from_source(assembly.source)
     label = GROUP_BY_ID[group].label
-    started_at = datetime.now(UTC)
+    stamp = (
+        None
+        if plan.expectation is None
+        else pipeline.EstimateStamp(
+            plan.expectation.discovery_usd, pipeline.ESTIMATE_COUNTING_VERSION, plan.agent.value
+        )
+    )
     # 実行の途中で止めても、起動したことと終わった起動の金額が残るようにする
-    with run_record.tracking(review, group, settings) as tracked:
+    with pipeline.stamp_run(stamp), run_record.tracking(review, group, settings) as tracked:
         result: GroupRunResult
         if group == MACRO:
             result = PolicyGroupResult(
-                macro_principles_run.run_policy(assembly, tracked), review, history
+                macro_principles_run.run_policy(
+                    assembly,
+                    tracked,
+                    assigned_principles=adapter_for(plan.agent).principle_numbers(),
+                ),
+                review,
+                history,
             )
         else:
             # 方針の状態は止める理由にせず、実行の前に知らせる。標準出力は --json の本体に空ける
@@ -582,12 +534,6 @@ def run_group(
                 else security.run_security(assembly, tracked, plan.mcp)
             )
             result = ShardedGroupResult(label, outcome, policy_notice, history)
-        if plan.expectation is not None and settings.has_spending_limit:
-            # 同意で示した発見役の見積もりを検証役の倍率の計算に使う
-            stamp = pipeline.EstimateStamp(
-                plan.expectation.discovery_usd, pipeline.ESTIMATE_COUNTING_VERSION
-            )
-            pipeline.record_estimate(review.id.directory(), group, stamp, started_at)
         return result
 
 
@@ -595,7 +541,7 @@ def run_review(
     identifier: str,
     group: GroupId,
     *,
-    invoke: claude.Invoke = claude.run,
+    invoke: Invoke | None = None,
     effort: Effort | None = None,
     as_json: bool = False,
     mcps: Iterable[str] = (),
@@ -607,8 +553,10 @@ def run_review(
     """
     review = _load_review_for_run(identifier)
     policy_shape = macro.policy_shape(review) if group == MACRO else None
-    defaults = resolve_run_defaults(group, policy_shape, effort)
-    settings = run_settings(group, invoke, defaults)
+    defaults = resolve_run_defaults(group, policy_shape)
+    settings = run_settings(group, adapter_for(None, invoke_override=invoke).invoke, defaults)
+    if effort is not None:
+        settings = replace(settings, effort=effort)
     history = load_history_checked(review.id.directory())
     assembly = AssemblyInput.from_loaded(review, history, docs=read_docs_for_review(review, group))
     mcp = load_mcp_selection(mcps, group, mcp_guide)
@@ -646,28 +594,14 @@ def prepare_run(args: argparse.Namespace, context: Context) -> PreparedRun:
     """資料と設定と計画を組む。何も書き始めない。`run` と `debug run` が共有する。"""
     # Windows では Codex の対応 OS の確認より先に、両エージェント共通の UNC 制限を適用する。
     review = _load_review_for_run(args.review) if is_windows() else None
-    uses_codex = args.agent == Agent.CODEX
-    if uses_codex:
-        if not codex_supported():
-            raise ValueError("Codex は macOS と Linux に対応しています")
-        codex.check_options(
-            model=args.model,
-            effort=args.effort,
-            max_budget_usd=args.max_budget_usd_per_call,
-        )
+    adapter = adapter_for(args.agent, invoke_override=context.invoke)
+    adapter.check_platform()
     group: GroupId = args.group
-    mcp = load_mcp_selection(args.mcps, group, args.mcp_guide, codex_cli=uses_codex)
+    mcp = load_mcp_selection(args.mcps, group, args.mcp_guide, agent=args.agent)
     if review is None:
         review = _load_review_for_run(args.review)
     shape = policy_shape_of(group, review)
-    defaults = resolve_run_defaults(
-        args.group,
-        shape,
-        args.effort,
-        args.model,
-        args.max_budget_usd_per_call,
-    )
-    adapter = adapter_for(args.agent, invoke_override=context.invoke)
+    defaults = resolve_run_defaults(group, shape, max_budget_usd=args.max_budget_usd_per_call)
     settings = adapter.run_settings(
         run_settings(group, adapter.invoke, defaults), None if shape is None else role_of(shape)
     )

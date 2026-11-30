@@ -26,6 +26,7 @@ from jigane.groups import viewpoints
 from jigane.groups.definitions import GROUP_BY_ID, MACRO
 from jigane.groups.policy_runs import PolicyShape, role_of
 from jigane.judgment_map.changes import CHANGES_FILE, without_whole_deletions
+from jigane.judgment_map.classification import FilePair
 from jigane.judgment_map.declaration import demote_headings
 from jigane.llm_runs import claude, pricing
 from jigane.llm_runs.defaults import resolve_run_defaults
@@ -209,11 +210,15 @@ def diff_changes_text(diff: str) -> str:
     return f"### 変更\n\n{DIFF_CHANGES_INTRO}\n\n{fence(diff)}"
 
 
-def verifier_changes(review: Review) -> adversarial.VerificationChanges:
+def verifier_changes(
+    review: Review, *, excluded_pairs: frozenset[FilePair] = frozenset()
+) -> adversarial.VerificationChanges:
     """検証役の変更の節と、判定役の抜粋でも読まないパスを同じ組から作る。"""
     diff = read_stored_file(review.id.directory(), CHANGES_FILE)
     pairs = load_pairs(review.id)
-    excluded = {pair for pair in pairs if shards.secret_path_for(pair) is not None}
+    excluded = excluded_pairs | {
+        pair for pair in pairs if shards.secret_path_for(pair) is not None
+    }
     excluded_paths = frozenset(
         path for pair in excluded for path in (pair.old_path, pair.new_path) if path is not None
     )
@@ -830,7 +835,7 @@ def estimate_macro(assembly: AssemblyInput, prompt: str | None = None) -> Policy
     plan = remembered_plan(assembly)
     prompt = remembered_prompt(assembly) if prompt is None else prompt
     prompt_bytes = len(prompt.encode("utf-8"))
-    discovery_input_tokens = resolve_run_defaults(GROUP, plan.shape, None).budget.prompt_tokens(
+    discovery_input_tokens = resolve_run_defaults(GROUP, plan.shape).budget.prompt_tokens(
         prompt_bytes
     )
     past_run = pipeline.past_run(review, GROUP, plan.shape)

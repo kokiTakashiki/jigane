@@ -3,11 +3,9 @@
 import errno
 import ntpath
 import os
-import re
 import shutil
 import subprocess
 import sys
-import threading
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
@@ -37,14 +35,6 @@ class CommandError(Exception):
         self.missing_executable = missing_executable
 
 
-CLAUDE_BINARY_ENVIRONMENT = "JIGANE_CLAUDE_BINARY"
-
-
-def _executable_name(args: list[str]) -> str:
-    # Windows 形式で読めば、POSIX でも "\\" 区切りのパスの名前を取り出せる
-    return PureWindowsPath(args[0]).stem.lower()
-
-
 def _launch_name(command: str) -> str:
     """一覧と突き合わせる名前。小文字にし、拡張子は ".exe" だけを落とす。
 
@@ -54,37 +44,23 @@ def _launch_name(command: str) -> str:
     return name.removesuffix(".exe")
 
 
-def _is_claude(args: list[str]) -> bool:
-    """先頭が claude の実行ファイルか。大文字小文字とパスの有無、拡張子を問わない。
-
-    JIGANE_CLAUDE_BINARY で差し替えた実行ファイル（偽の claude など）も claude として数える。
-    差し替えた名前が claude でなくても、llm_runs の外から起動できる抜け道にしないため。
-    """
-    if not args:
-        return False
-    names = {"claude"}
-    replaced = os.environ.get(CLAUDE_BINARY_ENVIRONMENT)
-    if replaced:
-        names.add(_executable_name([replaced]))
-    return _executable_name(args) in names
-
-
-# 起動してよい実行ファイルの名前。名前だけを見る claude の拒否は、env や sh -c などの中継を
-# 通すと抜けられるため、一覧の外の名前は起動の前に拒む。claude は run_claude_resolved だけが通る
+# sh や env などの中継も含め、この一覧の外は汎用の入口から起動しない。
 LAUNCHABLE_EXECUTABLES = frozenset({"git", "gh"})
+# 別の起動口の差し替え先と名前が重なっても、その実体は汎用の入口から起動しない。
+REVIEW_EXECUTABLE_ENVIRONMENT = "JIGANE_CLAUDE_BINARY"
 
 
 def _refuse_unlisted(args: list[str]) -> None:
     if not args:
         # 空の argv は subprocess が起動の失敗として扱う。名前が無いので一覧に当てられない
         return
-    if _is_claude(args):
-        raise CommandError(
-            args,
-            "claude は jigane.llm_runs から起動する。同意、予算、--restricted、"
-            "秘密のファイルの拒否は、その口だけが付ける",
-        )
     name = _launch_name(args[0])
+    replacement = os.environ.get(REVIEW_EXECUTABLE_ENVIRONMENT)
+    if (
+        replacement
+        and PureWindowsPath(args[0]).stem.lower() == PureWindowsPath(replacement).stem.lower()
+    ):
+        raise CommandError(args, "レビューエージェントの差し替え先は jigane.llm_runs から起動する")
     if name not in LAUNCHABLE_EXECUTABLES:
         allowed = "、".join(sorted(LAUNCHABLE_EXECUTABLES))
         raise CommandError(
@@ -111,7 +87,6 @@ def child_environment(args: list[str], env: dict[str, str] | None) -> dict[str, 
 # 扱いが Python の組み立てと食い違うため、これらを含む引数は安全に渡せない（BatBadBut）
 CMD_SPECIAL_CHARACTERS = frozenset('&|<>^%!"\r\n')
 CMD_SCRIPT_SUFFIXES = (".cmd", ".bat")
-CLAUDE_NATIVE_INSTALL_URL = "https://code.claude.com/docs/en/setup#install-on-native-windows"
 
 
 def launch_failure(
@@ -159,7 +134,12 @@ def find_executable(name: str, path: str) -> str | None:
     return None
 
 
-def resolve_command(args: list[str], env: dict[str, str] | None) -> list[str]:
+def resolve_command(
+    args: list[str],
+    env: dict[str, str] | None,
+    *,
+    unsafe_script_remedy: str = ".exe の実行ファイルを PATH の先に置いてください",
+) -> list[str]:
     """先頭を、PATH の絶対パスの項目から引いた実行ファイルのパスに解く。
 
     先頭がスラッシュかバックスラッシュを含む名前のときは PATH を見ず、書かれた場所だけを引く。
@@ -184,17 +164,11 @@ def resolve_command(args: list[str], env: dict[str, str] | None) -> list[str]:
     if found.lower().endswith(CMD_SCRIPT_SUFFIXES):
         unsafe = [a for a in [found, *args[1:]] if CMD_SPECIAL_CHARACTERS & set(a)]
         if unsafe:
-            if Path(args[0]).stem.lower() == "claude":
-                remedy = (
-                    "Claude Code の公式のインストーラで claude.exe を入れ直してください"
-                    f"（手順: {CLAUDE_NATIVE_INSTALL_URL}）"
-                )
-            else:
-                remedy = ".exe の実行ファイルを PATH の先に置いてください"
             raise CommandError(
                 args,
                 f"{found} は cmd.exe を通って起動されるため、cmd.exe の特別な文字"
-                f'（& | < > ^ % ! " と改行）を含む JSON などの引数を安全に渡せません。{remedy}',
+                '（& | < > ^ % ! " と改行）を含む JSON などの引数を安全に渡せません。'
+                f"{unsafe_script_remedy}",
             )
     return [found, *args[1:]]
 
@@ -205,98 +179,17 @@ def run_resolved(
 ) -> subprocess.CompletedProcess[str]:
     """subprocess.run に、resolve_command と launch_failure の変換を足したもの。
 
-    LAUNCHABLE_EXECUTABLES に無い名前（claude を含む）は断る。
+    LAUNCHABLE_EXECUTABLES に無い名前は断る。
     """
     _refuse_unlisted(args)
     return _run_resolved(args, **kwargs)
-
-
-# claude-haiku-5-5 を知らない版は費用を誤って見積もり、上限で止まる。2.1.308 で正しいことを確かめた
-MINIMUM_CLAUDE_VERSION = (2, 1, 308)
-_CLAUDE_VERSION = re.compile(r"\s*(\d+)\.(\d+)\.(\d+)")
-_CLAUDE_VERSION_TIMEOUT_SECONDS = 60
-# 版を確かめ終えた claude の絶対パス。確かめは実体ごとにプロセスで一度だけ行う
-_checked_claude_binaries: set[str] = set()
-_checked_claude_lock = threading.Lock()
-
-
-def run_claude_resolved(
-    args: list[str],
-    **kwargs: Any,  # noqa: ANN401 subprocess.run の引数を、呼び出し側が選んだまま渡す
-) -> subprocess.CompletedProcess[str]:
-    """run_resolved の claude 用。jigane.llm_runs.claude.run だけが呼ぶ。
-
-    claude の実体を一度だけ解き、その実体の版を確かめてから、同じ実体で起動する。
-    外からの呼び出しは ast-grep の規則が落とす。
-    """
-    launched = _resolve_claude(args, kwargs.get("env"))
-    with _checked_claude_lock:
-        if launched[0] not in _checked_claude_binaries:
-            _require_claude_version(launched[0], kwargs)
-            _checked_claude_binaries.add(launched[0])
-    return _run_resolved(launched, **kwargs)
-
-
-def run_codex_resolved(
-    args: list[str],
-    **kwargs: Any,  # noqa: ANN401 subprocess.run の引数
-) -> subprocess.CompletedProcess[str]:
-    """Codex の実行とログイン状態の照会専用。"""
-    if args[:2] != ["codex", "exec"] and args[:3] != ["codex", "login", "status"]:
-        raise CommandError(args, "Codex は codex exec と codex login status だけを起動できます")
-    if is_windows():
-        raise CommandError(args, "Codex の起動は macOS と Linux に限ります")
-    return _run_resolved(args, **kwargs)
-
-
-def _resolve_claude(args: list[str], env: dict[str, str] | None) -> list[str]:
-    """先頭を claude の実体の絶対パスにした argv。版の確かめと起動に同じ実体を使うため。"""
-    # 引数ごと解く。cmd.exe を通る実体の断りは引数を見るため、版の確かめより先に効かせる
-    resolved = resolve_command(args, env)
-    if is_windows():
-        return resolved
-    # リンクの先ではなく、PATH で見つけた名前のまま起動する
-    return [str(Path(resolved[0]).absolute()), *resolved[1:]]
-
-
-def _require_claude_version(binary: str, kwargs: dict[str, Any]) -> None:
-    """古い、または版を読み取れない claude を起動させない。版の文字列は claude の自己申告。"""
-    command = [binary, "--version"]
-    try:
-        completed = _run_resolved(
-            command,
-            cwd=kwargs.get("cwd"),
-            env=kwargs.get("env"),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=_CLAUDE_VERSION_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        completed = None
-    match = None if completed is None else _CLAUDE_VERSION.match(completed.stdout or "")
-    if completed is None or completed.returncode != 0 or match is None:
-        shown = "応答がありません" if completed is None else (completed.stdout or completed.stderr)
-        raise CommandError(
-            command,
-            f"Claude Code の版を読み取れないため起動しません（{shown.strip()[-200:]}）。"
-            "`claude --version` が版を返すことを確かめ、2.1.308 以降を入れてください",
-        )
-    version = tuple(int(part) for part in match.groups())
-    if version < MINIMUM_CLAUDE_VERSION:
-        shown = ".".join(str(part) for part in version)
-        raise CommandError(
-            command,
-            f"Claude Code {shown} は jigane の使うモデルの費用を誤って見積もることがあるため、"
-            "起動しません。2.1.308 以降へ上げてください",
-        )
 
 
 def _run_resolved(
     args: list[str],
     **kwargs: Any,  # noqa: ANN401 subprocess.run の引数を、呼び出し側が選んだまま渡す
 ) -> subprocess.CompletedProcess[str]:
+    """起動と OS エラーの変換。呼び出しは git と各アダプターの検査済みの口に限る。"""
     launched = resolve_command(args, kwargs.get("env"))
     try:
         return subprocess.run(launched, **kwargs)  # noqa: PLW1510 check は呼び出し側が渡す

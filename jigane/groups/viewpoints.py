@@ -95,7 +95,7 @@ def by_uuid(identifier: uuid.UUID) -> Viewpoint:
 
 
 def design_principles(*, include_policy_only: bool = False) -> tuple[Viewpoint, ...]:
-    """表の順に共通の原則を返す。Codex の方針（図の形）は P5 も含める。"""
+    """表の順に通常の候補を返す。縮約資料では P5 も含められる。"""
     return tuple(
         viewpoint
         for viewpoint in VIEWPOINTS

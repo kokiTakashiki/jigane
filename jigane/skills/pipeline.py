@@ -4,7 +4,9 @@ import json
 import logging
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -241,6 +243,7 @@ def run_state_head[RunT: "GroupRun"](
         dropped_without_evidence=drops.without_evidence,
         dropped_invalid_schema=drops.invalid_schema,
         others={},
+        estimate_stamp=_ACTIVE_ESTIMATE.get(),
     )
 
 
@@ -312,6 +315,7 @@ class GroupRun(ABC):
         stored_discarded = value.get("discarded")
         stored_invocations = value.get("invocations")
         stored_failures = value.get("launch_failures")
+        stamp = EstimateStamp.from_json(value)
         typed = {
             *cls._HEAD_PLAIN_KEYS,
             *cls._HEAD_NESTED_KEYS,
@@ -320,6 +324,8 @@ class GroupRun(ABC):
             ESTIMATE_VERSION_KEY,
             *own_keys,
         }
+        if stamp is not None and stamp.agent is not None:
+            typed.add(ESTIMATE_AGENT_KEY)
         return {
             **{key: value.get(key) for key in cls._HEAD_PLAIN_KEYS},
             "discarded": None
@@ -334,7 +340,7 @@ class GroupRun(ABC):
             "effort": value.get("effort"),
             "effort_recorded": "effort" in value,
             "others": {key: item for key, item in value.items() if key not in typed},
-            "estimate_stamp": EstimateStamp.from_json(value),
+            "estimate_stamp": stamp,
         }
 
     def _head_to_json(self) -> dict[str, Any]:
@@ -388,22 +394,24 @@ class GroupRun(ABC):
 
 
 # 見積もりの数え方の版。数え方を変えたら上げる。倍率は今の版を持つ回だけから引く
-ESTIMATE_COUNTING_VERSION = 1
+ESTIMATE_COUNTING_VERSION = 2
 # 回の記録の任意の欄。古い記録は持たず、その回は「見積もりの記録が無い」ものとして読む
 ESTIMATE_USD_KEY = "discovery_estimate_usd"
 ESTIMATE_VERSION_KEY = "estimate_version"
+ESTIMATE_AGENT_KEY = "estimate_agent"
 
 
 @dataclass(frozen=True)
 class EstimateStamp:
-    """回の記録に残す、走らせる前の発見役の見積もりとその数え方の版。"""
+    """発見役の見積もりと数え方の版、実行に選んだエージェントの保存値。"""
 
     discovery_usd: float
     counting_version: int
+    agent: str | None = None
 
     @classmethod
     def from_json(cls, value: Mapping[str, Any]) -> "EstimateStamp | None":
-        """どちらかの欄が無い、または数でなければ None。bool は数として読まない。"""
+        """額と版を読み、エージェントの欄を持たない旧版も保持する。"""
         usd = value.get(ESTIMATE_USD_KEY)
         version = value.get(ESTIMATE_VERSION_KEY)
         if (
@@ -413,10 +421,28 @@ class EstimateStamp:
             or not isinstance(version, int)
         ):
             return None
-        return cls(float(usd), version)
+        agent = value.get(ESTIMATE_AGENT_KEY)
+        return cls(float(usd), version, agent if isinstance(agent, str) else None)
 
     def to_json(self) -> dict[str, Any]:
-        return {ESTIMATE_USD_KEY: self.discovery_usd, ESTIMATE_VERSION_KEY: self.counting_version}
+        stored = {
+            ESTIMATE_USD_KEY: self.discovery_usd,
+            ESTIMATE_VERSION_KEY: self.counting_version,
+        }
+        return stored if self.agent is None else {**stored, ESTIMATE_AGENT_KEY: self.agent}
+
+
+_ACTIVE_ESTIMATE: ContextVar[EstimateStamp | None] = ContextVar("run_estimate", default=None)
+
+
+@contextmanager
+def stamp_run(stamp: EstimateStamp | None) -> Iterator[None]:
+    """回の記録を組む間だけ刻印を渡す。保存される時点で、今回の記録が刻印を持つ。"""
+    token = _ACTIVE_ESTIMATE.set(stamp)
+    try:
+        yield
+    finally:
+        _ACTIVE_ESTIMATE.reset(token)
 
 
 def _read_stops(stored: Sequence[Mapping[str, Any]] | None) -> tuple[StoredBudgetStop, ...] | None:
@@ -671,32 +697,6 @@ def save_run(
         runs = read_runs(directory)
         previous = runs.get(group)
         runs[group] = run_state if previous is None else previous.next_round(run_state)
-        write_runs(directory, runs)
-
-
-def record_estimate(
-    directory: Path, group: GroupId, stamp: EstimateStamp, started_at: datetime
-) -> None:
-    """その群の最新の回の記録へ、発見役の見積もりと数え方の版を足す。
-
-    started_at 以降に書かれた記録にだけ足す。この起動が記録を書かずに終わった（見送り、
-    図が走らなかった回など）ときの最新は前の回のもので、今回の見積もりを付けてはならない。
-    """
-    with review_lock(directory):
-        runs = read_runs(directory)
-        run = runs.get(group)
-        if run is None or run.ran_at is None:
-            # 足す先が無い
-            return
-        try:
-            ran_at = datetime.fromisoformat(run.ran_at)
-        except ValueError:
-            # 保存済みの値の形が不正。いつの回か分からないので刻印を足さない
-            return
-        if ran_at < started_at.replace(microsecond=0):
-            # 前の回の記録。倍率の元にしない
-            return
-        runs[group] = replace(run, estimate_stamp=stamp)
         write_runs(directory, runs)
 
 

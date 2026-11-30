@@ -12,19 +12,24 @@ from jigane.flaky.explanation import explain
 from jigane.flaky.unreadable_explanation import explanation_of
 from jigane.gates.entry import (
     GATES_FORMAT,
+    OLDEST_GATES_FORMAT,
     FlakyDetail,
     GateEntry,
     GateKind,
     Gates,
     GateSeverity,
+    MicroSelectionDetail,
+    NumberAllocator,
     NumberLedger,
     UnreadableDetail,
 )
 from jigane.gates.line_scope import AllLines, ChangedLines, LineScope
 from jigane.git.tree_files import read_tree_bytes
 from jigane.judgment_map.allow_annotation import split_rows
-from jigane.judgment_map.classification import Segment
+from jigane.judgment_map.classification import FilePair, Segment
+from jigane.judgment_map.micro_selection import MICRO_DELETION_EXPLANATION, select_micro_diff
 from jigane.judgment_map.unreadable_constructs import Occurrence, unreadable_constructs
+from jigane.preconditions.required import required
 from jigane.regex.gate_tags import REGEX_ANNOTATION_ID, annotation_entry, detect_tags, regex_entry
 from jigane.storage.atomic_write import write_text_atomic
 from jigane.storage.review_access import read_stored_file_if_present
@@ -32,6 +37,7 @@ from jigane.storage.review_error import ReviewError
 from jigane.storage.store_format import require_current_version
 
 GATES_FILE = "gates.json"
+MICRO_DELETION_ID = "MICRO-DELETION-UNREVIEWED"
 
 
 def _read_lines(root: Path, path: str) -> list[str] | None:
@@ -117,6 +123,7 @@ def update_gates(  # noqa: PLR0913 -- 呼び側が揃える入力で、束ねる
     renames: Mapping[str, str],
     base_root: Path | None = None,
     unreadable_segments: Sequence[Segment],
+    diff_pairs: Sequence[FilePair] | None = None,
 ) -> Gates:
     """検出し直して番号を割り当て、gates.json に保存する。番号は再利用しない。"""
     previous = load_gates(directory)
@@ -145,6 +152,10 @@ def update_gates(  # noqa: PLR0913 -- 呼び側が揃える入力で、束ねる
     for item in unreadable_constructs(unreadable_segments, root, base_root).occurrences:
         base = NumberLedger.base_key(item.path, item.kind.entry_id, f"{item.side}\0{item.excerpt}")
         warnings.append(_unreadable_entry(ledger.assign(base, GateKind.WARNING), item))
+    if diff_pairs is not None:
+        selection = select_micro_diff(base_root, root, diff_pairs, segments)
+        if selection.removal_without_targets is not None:
+            warnings.append(_micro_deletion_entry(ledger, selection.removal_without_targets))
     gates = Gates(tuple(violations), tuple(warnings), ledger.settle())
     text = json.dumps(gates.to_json(), ensure_ascii=False, indent=2)
     write_text_atomic(directory / GATES_FILE, text)
@@ -165,6 +176,21 @@ def _unreadable_entry(number: str, item: Occurrence) -> GateEntry:
     )
 
 
+def _micro_deletion_entry(ledger: NumberAllocator, removal: Segment) -> GateEntry:
+    path = required(removal.old_path)
+    base = NumberLedger.base_key(path, MICRO_DELETION_ID, "")
+    return GateEntry(
+        ledger.assign(base, GateKind.WARNING),
+        MICRO_DELETION_ID,
+        path,
+        removal.old_span.start_line if removal.old_span is not None else 1,
+        "",  # 選定で読めなかった資料の本文は警告に含めない
+        MICRO_DELETION_EXPLANATION.to_json(),
+        GateSeverity.MICRO_SELECTION,
+        MicroSelectionDetail(),
+    )
+
+
 def load_gates(directory: Path) -> Gates | None:
     text = read_stored_file_if_present(directory, GATES_FILE)
     if text is None:
@@ -172,5 +198,7 @@ def load_gates(directory: Path) -> Gates | None:
     raw = json.loads(text)
     if not isinstance(raw, dict):
         raise ReviewError(f"{GATES_FILE} の最上位が辞書ではありません")
-    stored = require_current_version(GATES_FILE, raw, current=GATES_FORMAT)
+    stored = require_current_version(
+        GATES_FILE, raw, current=GATES_FORMAT, oldest=OLDEST_GATES_FORMAT
+    )
     return Gates.from_json(stored)

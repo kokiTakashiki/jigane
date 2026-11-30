@@ -236,20 +236,18 @@ def test_sharded_claude_launch_denies_paths_excluded_from_the_diff(
         assert "Read" in command[command.index("--tools") + 1].split(",")
         assert static_denials <= set(permissions["deny"])
         denials_by_role[role] = frozenset(permissions["deny"]) - static_denials
-    absolute_root = Path(synthetic_range.repository_root).resolve().as_posix()
-    if ":" in absolute_root[:2]:
-        absolute_root = f"/{absolute_root[0].lower()}{absolute_root[2:]}"
-    absolute_root = "".join(f"\\{char}" if char in "\\*?[] " else char for char in absolute_root)
+    root = Path(synthetic_range.repository_root).resolve()
+    read_prefix = claude._absolute_read_denial(root).removesuffix(")")
     assert denials_by_role == dict.fromkeys(
         expected_roles,
         frozenset(
             {
-                f"Read(/{absolute_root}/sample-old.pem)",
-                f"Read(/{absolute_root}/renamed.txt)",
-                rf"Read(/{absolute_root}/archive/sample\ \[draft\].txt)",
-                f"Read(/{absolute_root}/archive/sample.pem)",
-                f"Read(/{absolute_root}/.env.fixture)",
-                f"Read(/{absolute_root}/sample-deleted.pem)",
+                f"{read_prefix}/sample-old.pem)",
+                f"{read_prefix}/renamed.txt)",
+                rf"{read_prefix}/archive/sample\ \[draft\].txt)",
+                f"{read_prefix}/archive/sample.pem)",
+                f"{read_prefix}/.env.fixture)",
+                f"{read_prefix}/sample-deleted.pem)",
             }
         ),
     )
@@ -262,13 +260,9 @@ def test_absolute_read_denial_normalizes_windows_drive() -> None:
 
 
 @pytest.mark.parametrize("group", [MICRO, SECURITY])
-@pytest.mark.parametrize(
-    ("allow_tools", "compact"),
-    [(True, False), (False, False), (False, True)],
-    ids=["with-read", "without-read", "hunks"],
-)
+@pytest.mark.parametrize("allow_tools", [True, False], ids=["with-read", "without-read"])
 def test_sharded_roles_share_secret_file_exclusion(
-    synthetic_range: Review, group: GroupId, *, allow_tools: bool, compact: bool
+    synthetic_range: Review, group: GroupId, *, allow_tools: bool
 ) -> None:
     discovery: list[str] = []
     bundles: list[str] = []
@@ -293,12 +287,7 @@ def test_sharded_roles_share_secret_file_exclusion(
             bundles.append(invocation.prompt)
         return fake(invocation)
 
-    settings = settings_for(invoke)
-    settings = replace(
-        settings,
-        allow_tools=allow_tools,
-        budget=replace(settings.budget, compact_materials=compact),
-    )
+    settings = replace(settings_for(invoke), allow_tools=allow_tools)
     run = micro.run_micro if group == MICRO else security.run_security
     result = run(AssemblyInput.load(synthetic_range), settings)
     assert result.failed_splits == 0

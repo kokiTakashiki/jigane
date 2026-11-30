@@ -10,8 +10,8 @@ import pytest
 
 from jigane.commands import main
 from jigane.commands.exit_codes import EXIT_USAGE
-from jigane.commands.subcommands import estimate, run
 from jigane.llm_runs.usage_table import TOTAL_ROLE
+from jigane.skills import group_expectation
 
 REVIEW = "octo/synthetic@sample"
 
@@ -139,8 +139,7 @@ def test_login_debug_refuses_other_authentication_before_recording_a_run(
 def test_login_debug_refuses_unavailable_estimate(
     codex_trace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(estimate, "launch_prompts", lambda _: ())
-    monkeypatch.setattr(run, "launch_prompts", lambda _: ())
+    monkeypatch.setattr(group_expectation, "launch_prompts", lambda _: ())
     capsys.readouterr()
     assert main(["estimate", REVIEW, "macro", "--json"]) == 0
     report = json.loads(capsys.readouterr().out)
@@ -153,16 +152,36 @@ def test_login_debug_refuses_unavailable_estimate(
     assert not codex_trace.with_name("login-checked").exists()
 
 
-def test_login_debug_refuses_upper_limit_over_one_dollar_before_login(
-    codex_trace: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+def test_login_debug_uses_the_explicit_limit_above_one_dollar(
+    codex_trace: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setenv("OPENAI_API_KEY", "synthetic")
     capsys.readouterr()
     args = ["debug", "run", REVIEW, "macro", "--yes", "--max-usd", "1.0000000000000000001"]
-    assert main([*args, "--json"]) == 2
-    assert json.loads(capsys.readouterr().out)["stopped"] == "confirmation_required"
+    assert main([*args, "--json"]) == 0
+    assert 0 < json.loads(capsys.readouterr().out)["estimated_usd"] < 1
+    assert codex_trace.read_text(encoding="utf-8").splitlines() == ["diagram"]
+    assert codex_trace.with_name("login-checked").exists()
+
+
+@pytest.mark.parametrize(
+    ("group", "mcps", "reason"),
+    [
+        ("micro", "fixture", "セキュリティの群だけ"),
+        ("security", "other", "同じ集合ではありません"),
+        ("security", "fixture", "mcp-codex"),
+    ],
+)
+def test_debug_run_rejects_invalid_mcp_before_login(
+    codex_trace: Path, capsys: pytest.CaptureFixture[str], group: str, mcps: str, reason: str
+) -> None:
+    guide = Path("guide.toml")
+    guide.write_text('[mcps.fixture]\nuse_for = "合成の基準資料"\n', encoding="utf-8")
+    args = [REVIEW, group, "--mcps", mcps, "--mcp-guide", str(guide)]
+    capsys.readouterr()
+    assert main(["debug", "run", *args, "--yes", "--max-usd", "1", "--json"]) == 2
+    captured = capsys.readouterr()
+    assert reason in captured.err
+    assert "error" in json.loads(captured.out)
     assert not codex_trace.exists()
     assert not codex_trace.with_name("login-checked").exists()
 

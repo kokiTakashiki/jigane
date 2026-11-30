@@ -10,8 +10,9 @@ from test_claude import make_invocation
 
 from jigane.commands.failures import describe
 from jigane.git import process
-from jigane.git.process import CommandError, run_claude_resolved, run_command
-from jigane.llm_runs.claude import ClaudeInvocationError, run
+from jigane.git.process import CommandError, run_command
+from jigane.llm_runs import claude
+from jigane.llm_runs.claude import ClaudeInvocationError, run, run_claude_resolved
 
 CLAUDE_CMD = r"C:\Users\me\AppData\Roaming\npm\claude.cmd"
 NPM_TOOL_CMD = r"C:\Users\me\AppData\Roaming\npm\npm-tool.cmd"
@@ -52,7 +53,7 @@ def windows(monkeypatch: pytest.MonkeyPatch, installed: dict[str, str]) -> Launc
 
     monkeypatch.setattr(shutil, "which", which)
     monkeypatch.setattr(subprocess, "run", launches.run)
-    monkeypatch.setattr(process, "_checked_claude_binaries", set())
+    monkeypatch.setattr(claude, "_checked_claude_binaries", set())
     return launches
 
 
@@ -186,12 +187,12 @@ def test_claude_cmd_refusal_gives_the_reason_and_the_official_installer_url(
     message = str(raised.value)
     assert "cmd.exe を通って起動される" in message
     assert "claude.exe を入れ直してください" in message
-    assert process.CLAUDE_NATIVE_INSTALL_URL in message
+    assert claude.CLAUDE_NATIVE_INSTALL_URL in message
 
 
 def test_readme_gives_the_same_installer_url_as_the_refusal() -> None:
     readme = Path(__file__).parent.parent / "README.md"
-    assert process.CLAUDE_NATIVE_INSTALL_URL in section_prose(
+    assert claude.CLAUDE_NATIVE_INSTALL_URL in section_prose(
         readme.read_text(encoding="utf-8"), "## 導入"
     )
 
@@ -204,7 +205,7 @@ def test_other_cmd_refusal_keeps_the_exe_advice_without_the_claude_url(
         process.resolve_command(["npm-tool", "a&b"], None)
     message = str(raised.value)
     assert ".exe の実行ファイルを PATH の先に置いてください" in message
-    assert process.CLAUDE_NATIVE_INSTALL_URL not in message
+    assert claude.CLAUDE_NATIVE_INSTALL_URL not in message
 
 
 def test_claude_missing_stops_before_launching(

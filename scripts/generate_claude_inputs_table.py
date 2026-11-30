@@ -42,12 +42,14 @@ OUTSIDE_SENTENCE = (
 GROUPS_SENTENCE = "「渡る群」の macro は方針、micro は実装、security はセキュリティの群です。"
 # 道具の名前は claude.py の build_command と security.py の DISCOVERY_TOOLS が渡すもの
 ENVIRONMENT_SENTENCE = (
-    "環境変数は Claude Code のプロセスに置かれるだけです。"
-    "jigane が渡す道具は Read、Grep、Glob と、"
-    "MCP の資源を読む ReadMcpResourceTool、ListMcpResourcesTool だけで、"
-    "--restricted と blockReadsOutsideWorkingDirectories で作業ディレクトリの中に閉じるので、"
-    "モデルが環境変数を読んで送る道具は jigane からは渡りません。"
-    "ただし --mcps で渡した MCP サーバは、Claude Code が起動するプロセスで、"
+    "上の表の条件に従って、環境変数が Claude Code の子プロセスに引き継がれます。"
+    "jigane が渡す組み込みの道具は、役に応じて `Read`、`Grep`、`Glob` に限ります。"
+    "`--restricted` と `blockReadsOutsideWorkingDirectories` でこれらの道具による読み取りを"
+    "作業ディレクトリ内に限り、既知の秘密のファイル名などの読み取りも拒みます。"
+    "セキュリティの群で `--mcps` を指定した場合は、発見役に限って選んだ参照 MCP サーバを渡し、"
+    "資源の一覧・本文取得の道具 `ListMcpResourcesTool`、`ReadMcpResourceTool` と、"
+    "選んだサーバ固有の道具も許可します。"
+    "Claude Code が起動する MCP サーバのプロセスは、"
     "環境変数を受け継ぐことがあります。"
     "その道具が何を読んでモデルへ返すかは、サーバによります。"
 )

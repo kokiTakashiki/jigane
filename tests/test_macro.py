@@ -734,13 +734,6 @@ def test_run_passes_no_tools_and_one_call_with_turn_limit(project: Path) -> None
     assert "--max-turns" in claude.build_command(call)
 
 
-def test_effort_option_overrides_group_default(project: Path) -> None:
-    create_feature_review(project, ["src"], "p")
-    fake = MacroFake([discovered("M4")])
-    assert main(["run", "shop:p", "macro", "--effort", "medium"], invoke=fake) == EXIT_OK
-    assert fake.calls[0].effort == "medium"
-
-
 def known_model_settings(fake: MacroFake, max_budget_usd: float) -> claude.RunSettings:
     return with_budget(
         settings_for(fake, max_budget_usd=max_budget_usd), model="claude-sonnet-5-5"
@@ -792,18 +785,22 @@ def test_run_stops_for_model_without_price_using_highest_price(project: Path) ->
 
 @pytest.mark.usefixtures("all_principle_shapes")
 def test_run_prints_assumed_price_line_for_model_without_price(
-    project: Path, capsys: pytest.CaptureFixture[str]
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     create_feature_review(project, ["src"], "p")
+    unpriced = replace(GROUP_BY_ID[MACRO], model="unpriced-model")
+    monkeypatch.setitem(GROUP_BY_ID, MACRO, unpriced)
     fake = MacroFake([discovered("M4")])
     # 表に無いモデルには最高の単価が当たり、既定の上限では見送られるため、上限を上げて走らせる
-    arguments = ["run", "shop:p", "macro", "--model", "m", "--max-budget-usd-per-call", "5"]
+    arguments = ["run", "shop:p", "macro", "--max-budget-usd-per-call", "5"]
     assert main(arguments, invoke=fake) == EXIT_OK
     err = capsys.readouterr().err
     assert (
-        "m は単価の表に無いため、表の最高の単価（20 USD / 100 万トークン）で見積もりました" in err
+        f"{unpriced.model} は単価の表に無いため、"
+        "表の最高の単価（20 USD / 100 万トークン）で見積もりました" in err
     )
     assert len(fake.calls) == 5
+    assert fake.diagram_calls[0].model == unpriced.model
 
 
 def test_estimate_json_reports_assumed_price_for_model_without_price(

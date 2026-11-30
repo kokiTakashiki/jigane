@@ -1,4 +1,3 @@
-import re
 from pathlib import Path
 
 import pytest
@@ -16,14 +15,13 @@ from jigane.groups.viewpoints import (
     design_principles,
 )
 from jigane.policy_materials.changed_files import PrebuiltSection
-from jigane.skills import adversarial, macro_compact, macro_principles_run, policy_figures
+from jigane.skills import adversarial, macro_principles_run, policy_figures
 from jigane.skills.assembly import AssemblyInput
 from jigane.skills.policy_figures import PROMPT_OMITTED, REGISTRY
 from jigane.skills.policy_principles import (
     FIGURE_KEYS_BY_PRINCIPLE,
     TREE_KEY,
     figure_keys_of,
-    principle_prompt,
     principle_prompts,
     principle_text,
 )
@@ -106,12 +104,9 @@ def test_prompt_wording_asks_for_every_violation_or_nit_and_never_for_discards()
     assert "指摘は少なく" not in template
 
 
-@pytest.mark.parametrize("compact", [False, True])
-def test_p1_example_identifiers_share_one_line_of_the_materials(
-    tmp_path: Path, *, compact: bool
-) -> None:
+def test_p1_example_identifiers_share_one_line_of_the_materials(tmp_path: Path) -> None:
     review = _range_review(tmp_path, _tree(P1_CASE / "before"), _tree(P1_CASE / "after"))
-    launches = macro_principles_run.principle_launches(AssemblyInput.load(review), compact=compact)
+    launches = macro_principles_run.principle_launches(AssemblyInput.load(review))
     [p1] = [launch.prompt for launch in launches if launch.viewpoint == SINGLE_SOURCE.number]
     lines = p1.splitlines()
     assert any("WorkerConfig" in line and "ClientConfig" in line for line in lines)
@@ -120,18 +115,20 @@ def test_p1_example_identifiers_share_one_line_of_the_materials(
 
 def test_p2_example_identifiers_share_one_line_of_the_materials(tmp_path: Path) -> None:
     review = callers_case("p2-a04", tmp_path)
-    lines = principle_prompt(AssemblyInput.load(review), YAGNI).splitlines()
+    launches = macro_principles_run.principle_launches(AssemblyInput.load(review))
+    [p2] = [launch.prompt for launch in launches if launch.viewpoint == YAGNI.number]
+    lines = p2.splitlines()
     for group in (["Table.render.max_width", "なし"], ["Table.render.align", "なし"]):
         assert any(all(word in line for word in group) for line in lines), group
 
 
-def test_compact_p3_launch_pairs_all_changes_in_a_public_signature(tmp_path: Path) -> None:
+def test_p3_launch_shows_both_forms_of_a_changed_public_signature(tmp_path: Path) -> None:
     old = (
         "def publish(channel: str, limit: int = 10, retries: int = 1, retired: bool = False, "
         "encoding: str = 'utf8'):"
     )
     new = (
-        "def publish(channel: str, limit: int = 20, retries: int = 1, encoding: str = 'utf8', "
+        "def publish(channel: str, limit: float = 10, retries: int = 1, encoding: str = 'utf8', "
         "label: str = '', quiet: bool = False, safe: bool = True, tracing: bool = False):"
     )
     base, head = tmp_path / "base", tmp_path / "head"
@@ -151,14 +148,14 @@ def test_compact_p3_launch_pairs_all_changes_in_a_public_signature(tmp_path: Pat
         },
         kind=ReviewKind.RANGE,
     )
-    launches = macro_principles_run.principle_launches(AssemblyInput.load(review), compact=True)
-    [p3] = [launch for launch in launches if launch.viewpoint == KISS.number]
-    assert adversarial.template_text(macro_compact.P3_GUIDE).strip() in p3.prompt
-    [paired] = [
-        line.split(" ~ ", 1)[1] for line in p3.prompt.splitlines() if " ~ def publish(" in line
-    ]
-    marks = re.compile(r"⟦([^¦]*)¦([^⟧]*)⟧")
-    assert len(marks.findall(paired)) >= 3
-    assert marks.sub(r"\1", paired) == old
-    assert marks.sub(r"\2", paired) == new
-    assert "return channel" not in p3.prompt
+    launches = macro_principles_run.principle_launches(AssemblyInput.load(review))
+    [p3] = [launch.prompt for launch in launches if launch.viewpoint == KISS.number]
+    assert TITLES["classes"] in _headings(p3)
+    before = "publish(channel: str, limit?: int, retries?: int, retired?: bool, encoding?: str)"
+    after = (
+        "publish(channel: str, limit?: float, retries?: int, encoding?: str, "
+        "label?: str, quiet?: bool, safe?: bool, tracing?: bool)"
+    )
+    assert f"~{after}" in p3
+    assert f"変更で形が変わった項目（`~`）の前の形: `m.{after}（前: {before}）`" in p3
+    assert "return channel" not in p3

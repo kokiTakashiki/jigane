@@ -10,7 +10,7 @@ from runs_support import write_runs_json
 from test_usage import invocation
 
 from jigane.commands import main
-from jigane.git import process
+from jigane.llm_runs import codex
 from jigane.llm_runs.usage_table import TOTAL_ROLE
 from jigane.reviews.resolution import resolve_review
 from jigane.storage.store import data_home
@@ -63,7 +63,7 @@ def test_codex_verifier_failure_keeps_unverified_candidate_and_attempt_costs(
     capsys: pytest.CaptureFixture[str],
     failure: str,
 ) -> None:
-    launch = process.run_codex_resolved
+    launch = codex.run_codex_resolved
 
     def fake(args: list[str], **kwargs: Any) -> CompletedProcess[str]:  # noqa: ANN401 起動引数
         result = launch(args, **kwargs)
@@ -76,7 +76,7 @@ def test_codex_verifier_failure_keeps_unverified_candidate_and_attempt_costs(
                 output.write_text('{"items":[]}', encoding="utf-8")
         return result
 
-    monkeypatch.setattr(process, "run_codex_resolved", fake)
+    monkeypatch.setattr(codex, "run_codex_resolved", fake)
     capsys.readouterr()
     assert _debug("security") == 3
     report = json.loads(capsys.readouterr().out)

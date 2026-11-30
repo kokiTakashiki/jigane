@@ -3,11 +3,9 @@ language: python
 severity: error
 message: claude は jigane.llm_runs.claude.run から起動する。同意、予算、--restricted、秘密のファイルの拒否はその口だけが付ける。
 # 検出は書き方を拾う補い。文字列の連結や変数を経由する形は拾えない。拾えない形は
-# jigane.git.process の run_command と run_resolved が claude の名前を断って止める。
+# jigane.git.process の run_command と run_resolved が git と gh の一覧で制限する。
 ignores:
   - jigane/llm_runs/claude.py
-  # 口の定義そのもの
-  - jigane/git/process.py
   # 口を呼ぶ試験（Windows の解決の試験）
   - tests/test_process_windows.py
   - tests/test_claude_launch_guard.py

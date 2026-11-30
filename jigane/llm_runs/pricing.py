@@ -5,6 +5,8 @@ from dataclasses import dataclass
 
 from jigane.preconditions.required import required
 
+NANOS_PER_USD = 1_000_000_000
+
 
 def estimate_input_tokens(text_bytes: int) -> int:
     # 日本語、英語、コードが混じるため係数 3 は仮置きである。後の段で実測して直す。

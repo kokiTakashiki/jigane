@@ -39,6 +39,7 @@ from jigane.judgment_map.map_kind import (
     JudgmentMapKind,
     dump_map,
 )
+from jigane.judgment_map.micro_selection import diff_trees_available
 from jigane.judgment_map.region_table import CodeRegion, Region, RegionTable
 from jigane.pull_request_context import bots
 from jigane.pull_request_context.background import (
@@ -83,7 +84,7 @@ from jigane.reviews.review_formats import (
     dump_review,
     load_regions,
 )
-from jigane.reviews.stored_pairs import load_pairs
+from jigane.reviews.stored_pairs import PairsNotSavedError, load_pairs
 from jigane.static_analysis.intake import (
     NO_STATIC,
     STATIC_FINDINGS_FILE,
@@ -680,6 +681,8 @@ class ContentBase[OriginT: ReviewOrigin]:
     origin: OriginT = field(kw_only=True)
     # 一回の組み立てで使った指摘。書くかどうかは種類で決まる（static_to_save）
     static: StaticSelection = field(default=NO_STATIC, kw_only=True)
+    # 差分の地図を組み立てたファイル対。保存前の選定にも同じ値を渡せるように持つ
+    diff_pairs: tuple[FilePair, ...] | None = field(default=None, kw_only=True)
 
     @property
     def warnings(self) -> list[str]:
@@ -822,15 +825,18 @@ def _save_review(
     unnumbered = map_kind_of(content)
     numbered, region_changes = _assign_numbers(unnumbered.table.regions, directory)
     map_kind = unnumbered.with_regions(numbered)
+    root = physical(Path(repository_root))
+    base_root = physical(diff_source.base_tree_path) if diff_source is not None else None
     gates = update_gates(
         directory,
-        physical(Path(repository_root)),
+        root,
         paths,
         judgment_map.segments,
         load_catalog(),
-        base_root=physical(diff_source.base_tree_path) if diff_source else None,
+        base_root=base_root,
         renames=judgment_map.renames,
         unreadable_segments=unreadable_segments_of(map_kind),
+        diff_pairs=content.diff_pairs,
     )
     review = Review(
         review_id,
@@ -851,6 +857,11 @@ def _save_review(
     write_text_atomic(
         directory / MAP_FILE, json.dumps(dump_map(map_kind), ensure_ascii=False, indent=2)
     )
+    if diff_source is not None and content.diff_pairs is not None:
+        write_text_atomic(
+            directory / PAIRS_FILE,
+            json.dumps(dump_pairs(content.diff_pairs), ensure_ascii=False),
+        )
     _write_static_findings(directory, static_to_save(content.static))
     if isinstance(content, PullRequestContent):
         bot_analysis = content.bot_analysis
@@ -1015,7 +1026,7 @@ def _write_diff_materials(
     touches: Sequence[BotTouch],
     finding_touches: Sequence[FindingTouch] = (),
 ) -> tuple[JudgmentMap, list[str]]:
-    """判断の地図を作り、changes.diff と pairs.json を書く。戻りの文字列は本文の上限の警告。"""
+    """判断の地図を作り、changes.diff を書く。戻りの文字列は本文の上限の警告。"""
     judgment_map = build_judgment_map(
         base_tree, head_tree, pairs, config, touches, finding_touches
     )
@@ -1027,7 +1038,6 @@ def _write_diff_materials(
             f"{omitted_by_limit} 件のファイルの本文を省きました"
         )
     (directory / CHANGES_FILE).write_text(changes, encoding="utf-8")
-    write_text_atomic(directory / PAIRS_FILE, json.dumps(dump_pairs(pairs), ensure_ascii=False))
     return judgment_map, warnings
 
 
@@ -1108,6 +1118,7 @@ def _build_pull_request_content(
         bot_analysis,
         origin=PullRequestOrigin(info, source),
         static=static,
+        diff_pairs=tuple(pairs),
     )
 
 
@@ -1218,6 +1229,7 @@ def _build_range_content(
         background=background,
         origin=RangeOrigin(local_range, source),
         static=static,
+        diff_pairs=tuple(pairs),
     )
 
 
@@ -1293,8 +1305,19 @@ def _refresh_diff_review(
     declare は、ツリーが同じときに宣言などの変更を保存して返す。build_content は、
     ツリーが変わったときに全体を作り直す内容を組み立てる。
     """
-    if not force_rebuild and head_sha == source.head_sha and merge_base == source.merge_base:
-        return _rebuild_stored_map(declare(), source)
+    if (
+        not force_rebuild
+        and head_sha == source.head_sha
+        and merge_base == source.merge_base
+        and diff_trees_available(source.base_tree_path, review.id.directory() / HEAD_TREE)
+    ):
+        try:
+            pairs = load_pairs(review.id)
+        except PairsNotSavedError:
+            # 保存した木やファイル対が欠ける記録は、同じコミットでも差分全体を作り直す。
+            pass
+        else:
+            return _rebuild_stored_map(declare(), source, pairs)
     updated, region_changes = save_review(
         review.id, build_content(), review.created_at, now(), review.repository_root
     )
@@ -1420,7 +1443,9 @@ def _stored_bot_analysis(directory: Path) -> bots.BotAnalysis:
     return stored.analysis()
 
 
-def _rebuild_stored_map(refreshed: RefreshResult, source: DiffSource) -> RefreshResult:
+def _rebuild_stored_map(
+    refreshed: RefreshResult, source: DiffSource, pairs: Sequence[FilePair]
+) -> RefreshResult:
     """コミットが同じ差分レビューの判断の地図とゲートを、保存したツリーから作り直す。
 
     jigane の分類の規則が変わると、入力が同じでも結果が変わる。
@@ -1438,7 +1463,7 @@ def _rebuild_stored_map(refreshed: RefreshResult, source: DiffSource) -> Refresh
     judgment_map = build_judgment_map(
         base_tree,
         head_tree,
-        load_pairs(review.id),
+        pairs,
         config,
         bot_analysis.touches(),
         static_touches(static),
@@ -1452,6 +1477,7 @@ def _rebuild_stored_map(refreshed: RefreshResult, source: DiffSource) -> Refresh
         base_root=base_tree,
         renames=judgment_map.renames,
         unreadable_segments=judgment_map.segments,
+        diff_pairs=pairs,
     )
     if (
         _comparable_map(review.map_kind) == _comparable_map(CodeMap.of(judgment_map))
@@ -1469,6 +1495,7 @@ def _rebuild_stored_map(refreshed: RefreshResult, source: DiffSource) -> Refresh
             review.background,
             bot_analysis,
             origin=review.origin,
+            diff_pairs=tuple(pairs),
         )
     elif isinstance(review.origin, RangeOrigin | FeatureOrigin):
         content = ReviewContent(
@@ -1478,6 +1505,7 @@ def _rebuild_stored_map(refreshed: RefreshResult, source: DiffSource) -> Refresh
             judgment_map,
             review.background,
             origin=review.origin,
+            diff_pairs=tuple(pairs),
         )
     else:
         # 保存した木を持つのは差分の出所だけで、設計書のレビューはここへ来る道を持たない
