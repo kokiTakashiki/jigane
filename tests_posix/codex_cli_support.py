@@ -32,6 +32,18 @@ if args[:2] == ["login", "status"]:
     status = (login_home / "login-mode").read_text()
     print(status, file=sys.stderr)
     sys.exit(1 if status == "Not logged in" else 0)
+if args[0] == "app-server":
+    assert args[args.index("--listen") + 1] == "stdio://"
+    assert json.loads(sys.stdin.readline())["method"] == "initialize"
+    print(json.dumps(dict(id=1, result=dict())), flush=True)
+    assert json.loads(sys.stdin.readline()) == dict(method="initialized")
+    params = dict(refreshToken=False)
+    assert json.loads(sys.stdin.readline()) == dict(method="account/read", id=2, params=params)
+    field = login_home / "account-plan"
+    plan = field.read_text() if field.is_file() else "pro"
+    account = dict(type="chatgpt", planType=plan)
+    print(json.dumps(dict(id=2, result=dict(account=account))), flush=True)
+    sys.exit(0)
 assert args[0] == "exec" and args[-1] == "-"
 assert not any(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr))
 assert "--ephemeral" in args and "--ignore-user-config" in args

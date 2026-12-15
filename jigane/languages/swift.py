@@ -410,7 +410,7 @@ class _SwiftRules(calls_core.RuleDefaults):
         return [
             text_of(names[0])
             for parameter in _descendants(node, "lambda_parameter")
-            if len(names := parameter.children_by_field_name("name")) <= 1
+            if len(names := parameter.children_by_field_name("name")) == 1
         ]
 
     def variables_of(self, node: Node) -> list[LocalVariable]:

@@ -10,6 +10,9 @@ import pytest
 
 from jigane.commands import main
 from jigane.commands.exit_codes import EXIT_USAGE
+from jigane.commands.subcommands import debug
+from jigane.commands.subcommands.run import PreparedRun
+from jigane.llm_runs import codex
 from jigane.llm_runs.usage_table import TOTAL_ROLE
 from jigane.skills import group_expectation
 
@@ -229,3 +232,38 @@ def test_codex_review_help_advertises_only_the_login_route(
             "--expect-range",
         )
     )
+
+
+@pytest.mark.parametrize(("plan_type", "managed"), [("business", True), ("pro", False)])
+def test_account_probe_reads_only_the_codex_login_type(
+    codex_trace: Path, capsys: pytest.CaptureFixture[str], plan_type: str, *, managed: bool
+) -> None:
+    account = codex_trace.with_name("codex-login") / "account-plan"
+    account.write_text(plan_type, encoding="utf-8")
+    assert codex.has_managed_login() is managed
+    assert not codex_trace.exists()
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize(("plan_type", "managed"), [("business", True), ("pro", False)])
+def test_debug_run_shows_org_notice_before_review_launch(
+    codex_trace: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    plan_type: str,
+    *,
+    managed: bool,
+) -> None:
+    account = codex_trace.with_name("codex-login") / "account-plan"
+    account.write_text(plan_type, encoding="utf-8")
+    execute = debug._execute
+
+    def check_notice(prepared: PreparedRun, added: debug.DebugRunAdded, *, as_json: bool) -> int:
+        assert not codex_trace.exists()
+        shown = capsys.readouterr().err
+        assert ("組織の管理者が配ったフック" in shown) is managed
+        return execute(prepared, added, as_json=as_json)
+
+    monkeypatch.setattr(debug, "_execute", check_notice)
+    assert main(["debug", "run", REVIEW, "macro", "--yes", "--max-usd", "1", "--json"]) == 0
+    assert codex_trace.read_text(encoding="utf-8").splitlines() == ["diagram"]

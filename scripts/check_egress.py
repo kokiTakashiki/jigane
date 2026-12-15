@@ -159,6 +159,7 @@ AGENT_LAUNCH_SCOPES = {
         (CLAUDE_MODULE, "_require_claude_version"),
         (CODEX_MODULE, "run_codex_resolved"),
     },
+    "run_claude_resolved": {(CLAUDE_MODULE, "has_managed_login")},
     "run_codex_resolved": {(CODEX_MODULE, scope) for scope in ("run", "_require_chatgpt_login")},
 }
 
@@ -345,17 +346,31 @@ def _hosts_in(value: str) -> Iterator[str]:
         yield name
 
 
+def _auth_method_labels(tree: ast.AST, module: str) -> set[int]:
+    """Claude Code が JSON で返す認証形式の値だけを、接続先の候補から外す。"""
+    if module != CLAUDE_MODULE:
+        return set()
+    comparison = ast.parse('status.get("authMethod") == "claude.ai"', mode="eval").body
+    return {
+        id(node.comparators[0])
+        for node, scope in _scopes(tree)
+        if scope == "has_managed_login"
+        and isinstance(node, ast.Compare)
+        and ast.dump(node) == ast.dump(comparison)
+    }
+
+
 def check_destinations(root: Path, allowlist: dict[str, Any]) -> list[str]:
     allowed = set(allowlist["destinations"]["hosts"]) | set(allowlist["display_only"]["hosts"])
     not_hosts = set(allowlist.get("not_hosts", {}).get("names", []))
     problems: list[str] = []
     for path in sorted((root / "jigane").rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        docstrings = _docstring_nodes(tree)
+        excluded = _docstring_nodes(tree) | _auth_method_labels(tree, _module_name(root, path))
         for node in ast.walk(tree):
             if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
                 continue
-            if id(node) in docstrings:
+            if id(node) in excluded:
                 continue
             problems.extend(
                 f"{path.relative_to(root).as_posix()}:{node.lineno}: 許可リストに無い宛先 {host}。"

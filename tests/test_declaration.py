@@ -157,11 +157,12 @@ def test_every_source_cuts_at_the_limit_and_warns_when_thin(
     assert exact.intent == head + "あ" * DECLARATION_TEXT_LIMIT
     assert exact.warnings == ()
 
-    over = build("あ" * (DECLARATION_TEXT_LIMIT + 5), thin=False)
+    length = DECLARATION_TEXT_LIMIT + 5
+    over = build("あ" * length, thin=False)
     assert over.intent == head + "あ" * DECLARATION_TEXT_LIMIT
-    assert len(over.warnings) == 1
-    assert label in over.warnings[0]
-    assert "切った" in over.warnings[0]
+    assert over.warnings == (
+        f"{label}が {length} 文字あり、先頭の {DECLARATION_TEXT_LIMIT} 文字で切った",
+    )
 
     assert build("", thin=True).warnings == (thin_warning,)
 

@@ -34,6 +34,7 @@ class Context:
     """
 
     invoke: Invoke
+    managed_hook_notice: Callable[[], tuple[str, ...]] = field(default=tuple, kw_only=True)
     # 呼び出しのたびにモジュールの関数を引く。検査が差し替えるのはこのモジュールの関数
     # なので、関数を直に渡すと差し替えが効かない
     is_terminal: Callable[[], bool] = field(
@@ -42,3 +43,7 @@ class Context:
     read_answer: Callable[[str], str] = field(
         default=lambda prompt: read_answer(prompt)  # noqa: PLW0108 差し替えが効くよう呼び出しのたびに引く
     )
+
+    def show_managed_hook_notice(self) -> None:
+        for line in self.managed_hook_notice():
+            print(line, file=sys.stderr)

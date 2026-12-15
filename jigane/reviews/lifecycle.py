@@ -13,7 +13,7 @@ from jigane.git import process
 from jigane.git.command_line import GitSubcommand
 from jigane.git.repository import Repository, identify, identify_git
 from jigane.git.revision import CommitSha, parse_commit_sha
-from jigane.git.tree_files import read_input_text, walk_tree_files
+from jigane.git.tree_files import read_input_text_prefix, walk_tree_files
 from jigane.judgment_map.changes import CHANGES_CHAR_LIMIT, CHANGES_FILE, render_changes
 from jigane.judgment_map.classification import (
     BotTouch,
@@ -26,6 +26,7 @@ from jigane.judgment_map.classification import (
 )
 from jigane.judgment_map.configuration import Config, load_config
 from jigane.judgment_map.declaration import (
+    DECLARATION_TEXT_LIMIT,
     Declaration,
     commits_declaration,
     extract_declaration,
@@ -924,7 +925,8 @@ def read_intent(
     if intent is not None and intent_file is not None:
         raise ReviewError("--intent と --intent-file は同時に指定できません")
     if intent_file is not None:
-        return intent_declaration(read_input_text(working_directory, intent_file))
+        prefix = read_input_text_prefix(working_directory, intent_file, DECLARATION_TEXT_LIMIT)
+        return intent_declaration(prefix.text, truncated=prefix.truncated)
     if intent is not None:
         return intent_declaration(intent)
     return None

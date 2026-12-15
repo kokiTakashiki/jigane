@@ -93,6 +93,38 @@ def test_findings_on_the_document_are_saved_and_shown(
     ]
 
 
+def test_show_marks_a_disclosed_nit_without_evidence(
+    repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    review = create_design_doc_review(repo, DOCUMENT_PATH)
+    outcome = {
+        "findings": [{**_on_document(), "in_scope": True, "scope_reason": ""}],
+        "merged": [],
+        "discarded": [
+            {
+                "source": "S1",
+                "kind": "disclosed_limitation",
+                "reason": "既知の限界として開示済み。",
+                "concern": "大量の入力で処理が遅れる可能性。",
+                "disclosed_at": "設計書の制限節",
+            }
+        ],
+    }
+    _run(review, MacroFake([], output=outcome))
+
+    assert main(["show", str(review.id), "macro"]) == EXIT_OK
+    text = capsys.readouterr().out
+    assert f"      根拠: {DOCUMENT_PATH}:5-5\n" in text
+    assert "開示の場所: 設計書の制限節）\n      根拠の行なし\n" in text
+
+    assert main(["show", str(review.id), "macro", "--json"]) == EXIT_OK
+    shown = json.loads(capsys.readouterr().out)
+    assert [(finding["id"], finding["evidence"]) for finding in shown["findings"]] == [
+        ("F1", _on_document()["evidence"]),
+        ("F2", []),
+    ]
+
+
 def test_previous_findings_reach_the_next_prompt(repo: Path) -> None:
     review = create_design_doc_review(repo, DOCUMENT_PATH)
     _run(review, MacroFake([_on_document()]))

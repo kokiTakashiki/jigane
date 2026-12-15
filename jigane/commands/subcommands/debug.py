@@ -7,6 +7,7 @@ import argparse
 import json
 import math
 import sys
+from collections.abc import Callable
 from decimal import Decimal
 from typing import NoReturn, TypedDict
 
@@ -181,10 +182,14 @@ def run_run(args: argparse.Namespace, context: Context) -> int:
         )
         return EXIT_USAGE
     prepared = run_subcommand.prepare_run(args, context)
-    return _run_estimated(args, prepared)
+    return _run_estimated(args, prepared, context.show_managed_hook_notice)
 
 
-def _run_estimated(args: argparse.Namespace, prepared: run_subcommand.PreparedRun) -> int:
+def _run_estimated(
+    args: argparse.Namespace,
+    prepared: run_subcommand.PreparedRun,
+    show_managed_hook_notice: Callable[[], None],
+) -> int:
     expectation = prepared.plan.expectation
     if expectation is None:
         raise ValueError("費用の見込みがないため debug run を実行できません")
@@ -205,6 +210,7 @@ def _run_estimated(args: argparse.Namespace, prepared: run_subcommand.PreparedRu
             run_subcommand.print_run_json(stopped_json(added))
         return EXIT_ESTIMATE_OVER_LIMIT
     adapter_for(args.agent).check_auth()
+    show_managed_hook_notice()
     return _execute(prepared, added, as_json=args.json)
 
 

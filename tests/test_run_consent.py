@@ -2,11 +2,12 @@ import dataclasses
 import io
 import json
 import re
+import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from fakes import MacroFake, MicroFake
+from fakes import RECORD, MacroFake, MicroFake
 
 from jigane.commands import build_parser, context, main
 from jigane.commands.consent import GroupBreakdown, LaunchPlan, consent_text, launch_plan
@@ -21,7 +22,7 @@ from jigane.commands.subcommands.run import (
 )
 from jigane.findings.records import HISTORY_FILE
 from jigane.groups.definitions import GROUP_BY_ID, MACRO, MICRO, SECURITY, Effort, GroupId
-from jigane.llm_runs import claude
+from jigane.llm_runs import claude, codex, codex_account
 from jigane.reviews.catalog import load_review
 from jigane.reviews.lifecycle import create_feature_review
 from jigane.reviews.resolution import resolve_review
@@ -31,7 +32,7 @@ from jigane.skills.estimator import estimate_of
 from jigane.skills.group_expectation import GroupExpectation, VerifierMultiplierSource
 from jigane.skills.launch_prompts import LaunchInput
 from jigane.skills.mcp import McpSelection, McpServer
-from jigane.storage.agent_selection import Agent
+from jigane.storage.agent_selection import Agent, save_agent
 
 pytestmark = pytest.mark.usefixtures("selected_agent")
 
@@ -110,6 +111,63 @@ def test_consent_invokes(
     assert "少なくとも 1 回" in err
     assert "発見役: 1 回 × 1 回の目安 0.5 USD = 0.5 USD" in err
     assert "超えることがあります" in err
+
+
+@pytest.mark.parametrize(
+    ("agent", "tier", "managed"),
+    [
+        (Agent.CLAUDE, "team", True),
+        (Agent.CLAUDE, "enterprise", True),
+        (Agent.CLAUDE, "max", False),
+        (Agent.CLAUDE, "unknown", False),
+        (Agent.CODEX, "business", True),
+        (Agent.CODEX, "enterprise", True),
+        (Agent.CODEX, "pro", False),
+    ],
+)
+def test_managed_hook_notice_precedes_consent(
+    review_name: str,
+    agent: Agent,
+    tier: str,
+    *,
+    managed: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    save_agent(agent)
+    calls: list[claude.Invocation] = []
+
+    def fake(invocation: claude.Invocation) -> claude.InvocationResult:
+        calls.append(invocation)
+        return claude.InvocationResult({"findings": []}, RECORD)
+
+    status = json.dumps({"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": tier})
+
+    def claude_status(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert args[1:] == ["--restricted", "auth", "status"]
+        assert kwargs["input"] == ""
+        return subprocess.CompletedProcess(args, 0, stdout=status)
+
+    monkeypatch.setattr(claude, "run_claude_resolved", claude_status)
+    monkeypatch.setattr(codex, "platform_supported", lambda: True)
+    monkeypatch.setattr(codex, "_check_login_home", lambda _env: None)
+    monkeypatch.setattr(
+        codex_account, "read_account", lambda *_: {"type": "chatgpt", "planType": tier}
+    )
+    monkeypatch.setattr(claude if agent == Agent.CLAUDE else codex, "run", fake)
+
+    def accept(_prompt: str) -> str:
+        assert not calls
+        shown = capsys.readouterr().err
+        assert ("組織の管理者が配ったフック" in shown) is managed
+        assert ("その送信先は、この表示では確認できません。" in shown) is managed
+        return "yes"
+
+    assert (
+        main(["run", review_name, "micro"], is_terminal=lambda: True, read_answer=accept)
+        == EXIT_OK
+    )
+    assert calls
 
 
 def test_run_has_no_option_to_skip_confirmation() -> None:

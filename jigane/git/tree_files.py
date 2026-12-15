@@ -6,11 +6,16 @@ import stat
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from jigane.git import process
 from jigane.git.command_line import GitSubcommand
 from jigane.git.invocation import git_command
 from jigane.git.repository import EXCLUDED_DIRECTORY_NAMES
+from jigane.git.text_prefix import read_text_prefix
+
+if TYPE_CHECKING:
+    from jigane.git.text_prefix import TextPrefix
 
 # レビューの本文に載せるファイルの大きさの上限。PR の作者が巨大なファイルを足しても、
 # 読み込みと解析に無制限のメモリと時間を使わせない。policy_tree の 1 MB と同じ値に揃えてある
@@ -278,24 +283,22 @@ def check_input_parents(root: Path, path: Path) -> Path | NotOpened:
     return current.joinpath(*parts[last_parent + 1 :])
 
 
-def read_input_text(root: Path, path: Path) -> str:
-    """明示された通常ファイルを、UTF-8 と universal newlines で読む。"""
+def _checked_input_path(root: Path, path: Path) -> tuple[Path, str]:
     filename = str(root / path)
     if path.anchor and not path.is_absolute():
         raise OSError(errno.EINVAL, os.strerror(errno.EINVAL), filename)
     checked = check_input_parents(root, path)
-    outcome: ReadOutcome
     if isinstance(checked, NotOpened):
-        outcome = checked
-    else:
-        directory, relative = split_input_path(root, checked)
-        if relative == ".":
-            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), filename)
-        outcome = read_tree(directory, relative, None)
-    if isinstance(outcome, Content):
-        return outcome.data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        raise _input_file_error(filename, checked)
+    directory, relative = split_input_path(root, checked)
+    if relative == ".":
+        raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), filename)
+    return directory, relative
+
+
+def _input_file_error(filename: str, outcome: NotOpened | TooLarge) -> OSError:
     if isinstance(outcome, TooLarge):
-        raise OSError(errno.EFBIG, os.strerror(errno.EFBIG), filename)
+        return OSError(errno.EFBIG, os.strerror(errno.EFBIG), filename)
     code = {
         TreeFileState.MISSING: errno.ENOENT,
         TreeFileState.NOT_REGULAR: errno.EISDIR,
@@ -304,7 +307,31 @@ def read_input_text(root: Path, path: Path) -> str:
     detail = outcome.detail
     if outcome.state is TreeFileState.REFUSED:
         detail = "シンボリックリンクを含むパスは読めません"
-    raise OSError(code, detail or os.strerror(code), filename)
+    return OSError(code, detail or os.strerror(code), filename)
+
+
+def read_input_text(root: Path, path: Path) -> str:
+    """明示された通常ファイルを、UTF-8 と universal newlines で読む。"""
+    directory, relative = _checked_input_path(root, path)
+    outcome = read_tree(directory, relative, None)
+    if isinstance(outcome, Content):
+        return outcome.data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    raise _input_file_error(str(root / path), outcome)
+
+
+def read_input_text_prefix(root: Path, path: Path, max_chars: int) -> "TextPrefix":
+    """明示された通常ファイルから、改行を正規化した先頭と切断の有無を返す。"""
+    directory, relative = _checked_input_path(root, path)
+    opened = _open_tree_file(directory, relative)
+    if isinstance(opened, NotOpened):
+        raise _input_file_error(str(root / path), opened)
+    try:
+        return read_text_prefix(opened.descriptor, max_chars)
+    except OSError as error:
+        outcome = NotOpened(TreeFileState.UNREADABLE, error.strerror or type(error).__name__)
+        raise _input_file_error(str(root / path), outcome) from None
+    finally:
+        os.close(opened.descriptor)
 
 
 def tree_file_state(root: Path, relative: str) -> TreeFileState:

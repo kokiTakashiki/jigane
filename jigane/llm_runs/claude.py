@@ -513,6 +513,31 @@ def claude_binary() -> str:
     return replaced
 
 
+def has_managed_login() -> bool:
+    """レビューと同じ認証環境で、組織の Claude Code ログインを確認する。"""
+    try:
+        result = run_claude_resolved(
+            [claude_binary(), "--restricted", "auth", "status"],
+            env=reviewer_environment(),
+            input="",
+            capture_output=True,
+            encoding="utf-8",
+            timeout=5,
+            check=False,
+        )
+        if result.returncode:
+            return False
+        status = loads_bounded(result.stdout, 8)
+    except (OSError, CommandError, subprocess.TimeoutExpired, ValueError):
+        return False
+    return (
+        isinstance(status, dict)
+        and status.get("loggedIn") is True
+        and status.get("authMethod") == "claude.ai"
+        and status.get("subscriptionType") in ("team", "enterprise")
+    )
+
+
 def secret_read_denials() -> list[str]:
     """作業ディレクトリの直下と任意の深さの両方で、秘密のファイルの Read を拒む規則。"""
     return [

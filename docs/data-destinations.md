@@ -45,6 +45,10 @@ Codex のホームに `.env`、`AGENTS.md`、`AGENTS.override.md` のいずれ�
 
 報告された使用量はモデル別の公開 API 単価で USD に換算し、`cost_source: usage_priced` で記録します。応答モデルの報告があれば要求モデルと照合し、使用量が足りない場合は `unreported` を記録します。不明な費用を含む合計は `null` です。契約に基づく請求額は OpenAI 側で確認してください。
 
+## 組織の管理フック
+
+Claude Code の Team・Enterprise または Codex の組織ログインを確認できたとき、レビューの実行前に管理フックの案内を表示します。管理フックが動く場合、選んだ CLI から組織が指定した送信先にレビュー資料が渡ることがあります。管理フックの配布状況や接続先は案内に含まれません。 ログイン種別を照会できなかったときは、従来の送信前の表示になります。Codex のレビュー起動ではフックを無効にする設定を渡しますが、組織の管理設定で有効にできます。[Claude Code のサーバー管理設定](https://code.claude.com/docs/en/server-managed-settings)・[Codex の管理フック](https://learn.chatgpt.com/docs/hooks#managed-hooks-in-local-codex)
+
 ## 付随の送信
 
 Claude Code は、プロンプトのほかに、使用の統計、誤りの報告、自動の更新の確かめ、機能の旗の取得などを送ることがあります。jigane は、起動する claude の環境に `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` を入れ、これらを止めます。利用者の環境に同じ変数が別の値で入っていても、jigane は 1 に上書きします。モデル API の送り先は次の節の環境変数で差し替えられます。MCP を指定した場合は選択したサーバへの接続も発生します。

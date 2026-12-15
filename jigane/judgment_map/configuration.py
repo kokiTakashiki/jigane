@@ -9,6 +9,7 @@ from jigane.git.tree_files import (
     MAX_REVIEW_FILE_BYTES,
     Content,
     NotOpened,
+    ReadOutcome,
     TooLarge,
     TreeFileState,
     read_tree,
@@ -95,7 +96,11 @@ def _config_for_unopened(state: TreeFileState, detail: str) -> Config:
 
 
 def load_config(repository_root: Path) -> Config:
-    outcome = read_tree(repository_root, CONFIG_FILE_NAME, MAX_REVIEW_FILE_BYTES)
+    return config_from_read(read_tree(repository_root, CONFIG_FILE_NAME, MAX_REVIEW_FILE_BYTES))
+
+
+def config_from_read(outcome: ReadOutcome) -> Config:
+    """読み取り済みの設定を解釈する。設定自体を資料に含める場合も同じ内容を使う。"""
     match outcome:
         case Content(data=data):
             pass

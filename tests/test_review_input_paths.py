@@ -1,4 +1,6 @@
+import errno
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -7,11 +9,11 @@ from test_repository_docs_reader import make_checkout
 from test_security import SecurityFake, write_mcp
 
 from jigane.commands import main
-from jigane.commands.exit_codes import EXIT_PROCESSING_FAILURE
+from jigane.commands.exit_codes import EXIT_OK, EXIT_PROCESSING_FAILURE
 from jigane.commands.subcommands.refresh import refresh_review
 from jigane.git import tree_files
 from jigane.groups.definitions import GroupId
-from jigane.judgment_map.declaration import DECLARATION_TEXT_LIMIT
+from jigane.judgment_map.declaration import DECLARATION_TEXT_LIMIT, EMPTY_INTENT_WARNING
 from jigane.repository_docs.kinds import DocumentKind, Launch
 from jigane.repository_docs.reader import (
     BaseTree,
@@ -22,14 +24,18 @@ from jigane.repository_docs.reader import (
 )
 from jigane.repository_docs.section import document_section
 from jigane.repository_docs.skip_reason import Unreadable
-from jigane.reviews.catalog import load_review
+from jigane.reviews.catalog import list_reviews, load_review
 from jigane.reviews.lifecycle import DeclaredInputs, create_feature_review, read_intent
+from jigane.reviews.resolution import resolve_review
 from jigane.skills import macro
 from jigane.skills.assembly import AssemblyInput
 from jigane.skills.mcp import McpSelection, SecurityConfigError
 from jigane.storage.agent_selection import Agent
 
 DUMMY_PRIVATE_TEXT = "レビュー入力に含めないダミー文"
+TRUNCATED_INTENT_WARNING = "利用者の文を先頭の 16000 文字で切った"
+WIDE_INTENT = "😀" * DECLARATION_TEXT_LIMIT
+INTENT_ENDING_IN_CR = WIDE_INTENT[:-1] + "\r"
 
 pytestmark = pytest.mark.usefixtures("tree_walk")
 
@@ -118,6 +124,128 @@ def test_intent_file_keeps_the_declaration_limit(
     monkeypatch.chdir(checkout / "src")
     result = refresh_review(review.id, DeclaredInputs(intent_file=Path("../../outside.txt")))
     assert result.review.declaration.intent == "木外の意図"
+
+
+@pytest.mark.parametrize(
+    ("prefix", "tail", "probe_bytes", "warnings"),
+    [
+        pytest.param(
+            WIDE_INTENT, b"\xff" * 100_000, 1, (TRUNCATED_INTENT_WARNING,), id="utf8-over"
+        ),
+        pytest.param(
+            INTENT_ENDING_IN_CR,
+            b"\n\xff" * 100_000,
+            2,
+            (TRUNCATED_INTENT_WARNING,),
+            id="crlf-over",
+        ),
+        pytest.param(WIDE_INTENT, b"", 0, (), id="utf8-eof"),
+        pytest.param(INTENT_ENDING_IN_CR, b"\n", 1, (), id="crlf-eof"),
+        pytest.param(
+            " " * DECLARATION_TEXT_LIMIT, b"a", 1, (TRUNCATED_INTENT_WARNING,), id="spaces-over"
+        ),
+        pytest.param(
+            " " * DECLARATION_TEXT_LIMIT, b"", 0, (EMPTY_INTENT_WARNING,), id="spaces-eof"
+        ),
+        pytest.param("", b"", 0, (EMPTY_INTENT_WARNING,), id="empty"),
+    ],
+)
+def test_cli_intent_file_reads_only_the_normalized_prefix(
+    checkout: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    prefix: str,
+    tail: bytes,
+    probe_bytes: int,
+    warnings: tuple[str, ...],
+) -> None:
+    path = checkout / "intent.txt"
+    encoded = prefix.encode("utf-8")
+    path.write_bytes(encoded + tail)
+    status = path.stat()
+    read = os.read
+    sizes: list[int] = []
+
+    def record_read(descriptor: int, size: int) -> bytes:
+        data = read(descriptor, size)
+        if os.path.samestat(status, os.fstat(descriptor)):
+            sizes.append(len(data))
+        return data
+
+    created = create_feature_review(checkout, ["src"], "kept", DeclaredInputs(intent="元の宣言"))
+    for command, review_name in [
+        (["new", "files", "src", "--name", "added"], "a/b:added"),
+        (["refresh", str(created.id)], str(created.id)),
+    ]:
+        sizes.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "read", record_read)
+            assert main([*command, "--intent-file", path.name]) == EXIT_OK
+        assert sizes
+        assert sum(sizes) == len(encoded) + probe_bytes
+        assert sum(sizes) <= 64_002
+        output = capsys.readouterr()
+        assert output.err == ""
+        assert [line for line in output.out.splitlines() if line.startswith("警告: ")] == [
+            f"警告: {warning}" for warning in warnings
+        ]
+        declaration = load_review(resolve_review(review_name)).declaration
+        assert declaration.intent == prefix.replace("\r", "\n")
+        assert declaration.warnings == warnings
+
+
+def test_cli_new_range_reads_a_bounded_intent_file(
+    repo_template: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "intent.txt"
+    path.write_bytes(WIDE_INTENT.encode("utf-8") + b"\xff")
+    monkeypatch.chdir(repo_template["root"])
+
+    assert main(["new", "range", "main..feature", "--intent-file", str(path)]) == EXIT_OK
+    declaration = load_review(resolve_review("octo/hello@feature")).declaration
+    assert declaration.intent == WIDE_INTENT
+    assert declaration.warnings == (TRUNCATED_INTENT_WARNING,)
+
+
+@pytest.mark.parametrize(
+    ("case", "kind"),
+    [
+        ("missing", "filesystem"),
+        ("directory", "filesystem"),
+        ("invalid-utf8", "invalid_input"),
+        ("read-error", "filesystem"),
+    ],
+)
+def test_cli_intent_file_failure_does_not_save(
+    checkout: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+    kind: str,
+) -> None:
+    path = checkout / "intent.txt"
+    created = create_feature_review(checkout, ["src"], "kept", DeclaredInputs(intent="元の宣言"))
+    if case == "directory":
+        path.mkdir()
+    elif case == "invalid-utf8":
+        path.write_bytes(b"valid\r\n\xf0\x9f")
+    elif case == "read-error":
+        path.write_bytes(b"valid")
+        status = path.stat()
+        read = os.read
+
+        def fail_read(descriptor: int, size: int) -> bytes:
+            if os.path.samestat(status, os.fstat(descriptor)):
+                raise OSError(errno.EACCES, "injected read failure")
+            return read(descriptor, size)
+
+        monkeypatch.setattr(os, "read", fail_read)
+
+    for command in (["new", "files", "src", "--name", "refused"], ["refresh", str(created.id)]):
+        assert main([*command, "--intent-file", path.name, "--json"]) == EXIT_PROCESSING_FAILURE
+        assert json.loads(capsys.readouterr().out)["error"]["kind"] == kind
+    assert [review.id for review in list_reviews()] == [created.id]
+    assert load_review(created.id).declaration == created.declaration
 
 
 @pytest.mark.parametrize("use_head", [False, True], ids=["base", "head"])

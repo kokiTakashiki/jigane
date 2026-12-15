@@ -145,7 +145,10 @@ def main(
     install_warning_handler()
     try:
         agent = _prepare_command(args)
-        context = Context(invoke=adapter_for(agent, invoke_override=invoke).invoke)
+        adapter = adapter_for(agent, invoke_override=invoke)
+        context = Context(invoke=adapter.invoke)
+        if invoke is None:
+            context = replace(context, managed_hook_notice=adapter.managed_hook_notice)
         if is_terminal is not None:
             context = replace(context, is_terminal=is_terminal)
         if read_answer is not None:

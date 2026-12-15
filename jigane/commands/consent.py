@@ -5,6 +5,7 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 
+from jigane.commands.context import Context
 from jigane.commands.public_urls import installed_version, terms_urls
 from jigane.git.process import CONSENT_PROMPT_END
 from jigane.groups.definitions import GROUP_BY_ID, MACRO, Effort, GroupId
@@ -172,7 +173,8 @@ def _expectation_line(expectation: GroupExpectation) -> str:
 
 
 def consent_text(
-    plan: LaunchPlan, version_lookup: Callable[[], str | None] = installed_version
+    plan: LaunchPlan,
+    version_lookup: Callable[[], str | None] = installed_version,
 ) -> list[str]:
     label = GROUP_BY_ID[plan.group].label
     expectation = plan.expectation
@@ -255,19 +257,12 @@ def is_yes(answer: str) -> bool:
     return answer.strip().lower() in ("y", "yes")
 
 
-def require_consent(
-    plan: LaunchPlan,
-    *,
-    is_terminal: Callable[[], bool],
-    read_answer: Callable[[str], str],
-) -> None:
-    """y か yes のときだけ返る。
-
-    それ以外の答えは ConsentDeclinedError、端末でないときは ConsentUnavailableError。
-    """
-    if not is_terminal():
+def require_consent(plan: LaunchPlan, context: Context) -> None:
+    """端末で案内し、利用者が y か yes と答えたときだけ返る。"""
+    if not context.is_terminal():
         raise ConsentUnavailableError("同意を得られないので起動しません。端末から実行してください")
     for line in consent_text(plan):
         print(line, file=sys.stderr)
-    if not is_yes(read_answer(f"続けますか{CONSENT_PROMPT_END}")):
+    context.show_managed_hook_notice()
+    if not is_yes(context.read_answer(f"続けますか{CONSENT_PROMPT_END}")):
         raise ConsentDeclinedError("同意が得られなかったので起動しませんでした")

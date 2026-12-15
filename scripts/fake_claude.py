@@ -26,6 +26,9 @@ def main(argv: list[str]) -> int:
         # 起動の前の版の確かめに、確かめを通る版で答える。記録には残さない
         sys.stdout.write(f"{VERSION} (Claude Code)\n")
         return 0
+    if argv == ["--restricted", "auth", "status"]:
+        sys.stdout.write('{"loggedIn": false}\n')
+        return EXIT_CODE
     entry = json.dumps({"time": datetime.now(UTC).isoformat(), "argv": argv}, ensure_ascii=False)
     log_path = environ.get(LOG_ENVIRONMENT)
     if log_path:

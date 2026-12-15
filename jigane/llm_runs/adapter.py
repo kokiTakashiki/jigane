@@ -120,6 +120,7 @@ class AgentAdapter(Protocol):
     def principle_numbers(self) -> frozenset[str]: ...
     def check_platform(self) -> None: ...
     def check_auth(self) -> None: ...
+    def managed_hook_notice(self) -> tuple[str, ...]: ...
     def review_budget(self, budget: claude.RunBudget) -> claude.RunBudget: ...
     def disclosure(
         self, group: GroupId, principles: tuple[str, ...], role: PolicyRole | None
@@ -159,6 +160,24 @@ class _LaunchAdapter:
     def check_auth(self) -> None:
         if self.codex_cli:
             codex.check_chatgpt_login()
+
+    def managed_hook_notice(self) -> tuple[str, ...]:
+        if self.codex_cli:
+            if not codex.has_managed_login():
+                return ()
+            login = "Codex CLI に保存された組織の ChatGPT ログインで送信します。"
+        else:
+            if not claude.has_managed_login():
+                return ()
+            login = (
+                "Claude Code にログイン中の組織のアカウント"
+                "（Team または Enterprise）で送信します。"
+            )
+        return (
+            login,
+            "組織の管理者が配ったフックが動く場合、レビュー資料は、組織が指定した送信先にも渡ります。",
+            "その送信先は、この表示では確認できません。組織の管理者に確かめてください。",
+        )
 
     def review_budget(self, budget: claude.RunBudget) -> claude.RunBudget:
         return codex.review_budget(budget) if self.codex_cli else budget

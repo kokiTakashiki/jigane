@@ -60,6 +60,55 @@ def test_default_selection_is_all_recommended_and_name_from_file(repo: Path) -> 
     assert load_review(review.id).origin == origin
 
 
+@pytest.mark.parametrize("signature", ["self, _", "self: Meter, _: Int"])
+@pytest.mark.parametrize("command", ["new", "refresh"])
+def test_design_review_handles_swift_closure_self_parameter(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    signature: str,
+    command: str,
+) -> None:
+    monkeypatch.chdir(repo)
+    document = repo / "docs" / "meter.md"
+    document.write_text("# 設計\n\n`Meter` の `register` を直す。\n", encoding="utf-8")
+    source = repo / "Meter.swift"
+    template = """\
+final class Meter {
+    var count = 0
+    func onSample(_ handler: (Meter, Int) -> Void) {
+        handler(self, count)
+    }
+    func register() {
+        onSample { (SIGNATURE) in
+            RECEIVER.count += 1
+        }
+    }
+}
+"""
+    new_review = ["new", "design-doc", "docs/meter.md", "--name", "swift-closure", "--json"]
+    if command == "refresh":
+        source.write_text(
+            template.replace("SIGNATURE", "meter, _").replace("RECEIVER", "meter"),
+            encoding="utf-8",
+        )
+        commit_all(repo, "add meter without self parameter")
+        assert commands.main(new_review) == 0
+        review_id = json.loads(capsys.readouterr().out)["id"]
+
+    source.write_text(
+        template.replace("SIGNATURE", signature).replace("RECEIVER", "self"),
+        encoding="utf-8",
+    )
+    commit_all(repo, "use self as a Swift closure parameter")
+    if command == "new":
+        assert commands.main(new_review) == 0
+        assert json.loads(capsys.readouterr().out)["id"] == "octo/hello+swift-closure"
+    else:
+        assert commands.main(["refresh", review_id, "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["updated"] is True
+
+
 def test_select_overrides_recommendation_and_name(repo: Path) -> None:
     review = create_design_doc_review(
         repo, "docs/shop-design.md", "mine", ["other.py", "cart.py", "other.py"]

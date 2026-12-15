@@ -80,8 +80,15 @@ def test_show_json_carries_the_concern_text_for_an_extracted_concern_without_pla
 def test_show_text_without_a_concern_does_not_substitute_the_text() -> None:
     lines = finding_lines(_triaged(_without_concern(("A",))), {})
     assert "元の文" not in "".join(lines)
-    assert lines == [f"  F1 nit  {NO_CONCERN_CLAIM}", "      開示の場所: A"]
-    assert finding_lines(_triaged(_without_concern(())), {}) == [f"  F1 nit  {NO_CONCERN_CLAIM}"]
+    assert lines == [
+        f"  F1 nit  {NO_CONCERN_CLAIM}",
+        "      開示の場所: A",
+        "      根拠の行なし",
+    ]
+    assert finding_lines(_triaged(_without_concern(())), {}) == [
+        f"  F1 nit  {NO_CONCERN_CLAIM}",
+        "      根拠の行なし",
+    ]
 
 
 def test_show_json_blanks_the_claim_without_a_concern() -> None:

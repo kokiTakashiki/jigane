@@ -617,10 +617,6 @@ def handle(args: argparse.Namespace, context: Context) -> int:
     # 同意が無ければ、記録の開始も含めて何も始めない
     prepared = prepare_run(args, context)
     assembly, settings, plan = prepared.assembly, prepared.settings, prepared.plan
-    require_consent(
-        plan,
-        is_terminal=context.is_terminal,
-        read_answer=context.read_answer,
-    )
+    require_consent(plan, context)
     require_unparsed_consent(assembly.review, read_answer=context.read_answer)
     return print_group_result(run_group(assembly, settings, plan=plan), as_json=args.json)

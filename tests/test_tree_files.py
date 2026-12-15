@@ -22,6 +22,7 @@ from jigane.git.tree_files import (
     TreeFileState,
     TreeFileTooLargeError,
     is_inside_tree,
+    read_input_text_prefix,
     read_tree,
     read_tree_bytes,
     read_tree_file,
@@ -224,6 +225,9 @@ def test_read_tree_file_refuses_non_regular_file(tmp_path: Path) -> None:
     else:
         (tmp_path / "pipe").mkdir()
     assert read_tree_file(tmp_path, "pipe") is None
+    with pytest.raises(IsADirectoryError) as caught:
+        read_input_text_prefix(tmp_path, Path("pipe"), 1)
+    assert caught.value.errno == errno.EISDIR
 
 
 def test_read_tree_file_refuses_directory(tmp_path: Path) -> None:
@@ -295,6 +299,10 @@ def test_read_tree_file_follows_symlinked_root(tmp_path: Path) -> None:
     link.symlink_to(real, target_is_directory=True)
     assert read_tree_file(link, "a.txt") == b"a"
     assert tree_file_state(link, "a.txt") is TreeFileState.READABLE
+    (real / "child").mkdir()
+    path = Path("child/../a.txt")
+    assert read_input_text_prefix(link, path, 1).text == "a"
+    assert read_input_text_prefix(link, real / "a.txt", 1).text == "a"
 
 
 @pytest.mark.parametrize("walk", [True, False])
@@ -320,6 +328,23 @@ def test_tree_file_states_in_both_open_paths(
     assert read_tree_file(root, "link.txt") is None
     # 途中の要素のリンクは、どちらの経路でも拒む
     assert read_tree_file(root, "dlink/a.txt") is None
+    for path, code in (
+        (".", errno.EISDIR),
+        ("d", errno.EISDIR),
+        ("none.txt", errno.ENOENT),
+        ("link.txt", errno.ELOOP),
+        ("dlink/a.txt", errno.ELOOP),
+        ("dlink/../d/a.txt", errno.ELOOP),
+    ):
+
+        def has_expected_errno(error: OSError, expected: int = code) -> bool:
+            return error.errno == expected
+
+        with pytest.raises(OSError, check=has_expected_errno) as caught:
+            read_input_text_prefix(root, Path(path), 1)
+        assert caught.value.filename == str(root / path)
+        if code == errno.ELOOP:
+            assert caught.value.strerror == "シンボリックリンクを含むパスは読めません"
 
 
 def test_unreadable_is_distinct_from_missing(

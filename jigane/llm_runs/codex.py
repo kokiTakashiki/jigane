@@ -12,7 +12,14 @@ from typing import Any
 from jigane.git import process
 from jigane.groups.definitions import MICRO, SECURITY, Effort, GroupId
 from jigane.groups.policy_runs import PolicyRole
-from jigane.llm_runs import claude, codex_command, codex_mcp, codex_platform_supported, read_server
+from jigane.llm_runs import (
+    claude,
+    codex_account,
+    codex_command,
+    codex_mcp,
+    codex_platform_supported,
+    read_server,
+)
 from jigane.llm_runs.cost import Unreported, UsagePriced
 from jigane.llm_runs.finding_model import RELATIVE_PATH_PATTERN
 from jigane.llm_runs.invocation import (
@@ -405,6 +412,24 @@ def check_chatgpt_login() -> None:
             raise ValueError(
                 f"Codex CLI のログイン状態を確認できません。{LOGIN_REQUIRED}"
             ) from error
+
+
+def has_managed_login() -> bool:
+    if not platform_supported():
+        return False
+    try:
+        with TemporaryDirectory(prefix="jigane-codex-account-") as temporary:
+            directory = Path(temporary).resolve()
+            env = _cli_environment(directory)
+            _check_login_home(env)
+            account = codex_account.read_account(directory, env, _CHATGPT_AUTH_CONFIG)
+    except (OSError, process.CommandError, ValueError):
+        return False
+    return (
+        account is not None
+        and account.get("type") == "chatgpt"
+        and account.get("planType") in ("business", "team", "enterprise", "edu")
+    )
 
 
 _PROVIDER_CONFIG = (

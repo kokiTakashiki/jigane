@@ -165,11 +165,13 @@ def finding_lines(finding: TriagedFinding, marks: dict[str, str]) -> list[str]:
             places = [f"      {line}"]
     # 捨てた候補から写した nit の観点は印であり、利用者には見せない
     viewpoint = "" if body.viewpoint == DISCARDED_VIEWPOINT else body.viewpoint
+    evidence_line = (
+        f"根拠: {', '.join(location(item) for item in evidence)}" if evidence else "根拠の行なし"
+    )
     return [
         f"  {body.id}{mark} {body.severity} {viewpoint} {claim}",
         *places,
-        # 捨てた候補から写した指摘は根拠の位置を持たない
-        *([f"      根拠: {', '.join(location(item) for item in evidence)}"] if evidence else []),
+        f"      {evidence_line}",
         *(adjudication_lines(body.adjudication) if body.adjudication is not None else []),
     ]
 

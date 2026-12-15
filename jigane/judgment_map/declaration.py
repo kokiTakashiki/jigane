@@ -271,7 +271,11 @@ EMPTY_INTENT_WARNING = "利用者の文が空。宣言は空になる"
 EMPTY_COMMITS_WARNING = "範囲のコミットに本文が無い。宣言は題だけになる"
 
 
-def intent_declaration(text: str) -> Declaration:
+def intent_declaration(text: str, *, truncated: bool = False) -> Declaration:
+    if truncated:
+        # ファイルの先頭だけでは、宣言全体が空白かどうかは分からない。
+        warning = f"利用者の文を先頭の {DECLARATION_TEXT_LIMIT} 文字で切った"
+        return Declaration(DeclarationSource.INTENT, text, (), (warning,))
     return bounded_declaration(
         DeclarationSource.INTENT,
         "",
